@@ -21,6 +21,10 @@ mod host;
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod panel_layout;
+#[cfg(any(target_arch = "wasm32", test))]
+mod tablet;
+#[cfg(any(target_arch = "wasm32", test))]
+mod viewport_lock;
 
 #[cfg(target_arch = "wasm32")]
 mod web {
@@ -31,46 +35,88 @@ mod web {
     const CANVAS_ID: &str = "cadcraft_canvas";
     const LOADING_ID: &str = "cadcraft_loading";
 
+    struct PerfHud {
+        enabled: bool,
+        last_ms: f64,
+        ema_dt_ms: f64,
+    }
+
+    impl PerfHud {
+        fn new(enabled: bool) -> Self {
+            Self { enabled, last_ms: 0.0, ema_dt_ms: 16.6 }
+        }
+
+        fn draw(&mut self, ctx: &egui::Context, build_ms: f64, draw_ms: f64) {
+            if !self.enabled {
+                return;
+            }
+            let now = web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now());
+            if self.last_ms > 0.0 {
+                let dt = (now - self.last_ms).clamp(1.0, 250.0);
+                self.ema_dt_ms = self.ema_dt_ms * 0.85 + dt * 0.15;
+            }
+            self.last_ms = now;
+            let fps = if self.ema_dt_ms > 0.0 { 1000.0 / self.ema_dt_ms } else { 0.0 };
+            let text = format!("{fps:.0} fps · {:.1} ms (build {build_ms:.1} / draw {draw_ms:.1})", self.ema_dt_ms);
+            egui::Area::new(egui::Id::new("cadcraft_perf_hud"))
+                .anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 36.0))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgba_unmultiplied(12, 16, 20, 215))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(text).monospace().size(11.0).color(egui::Color32::from_rgb(90, 232, 175)));
+                        });
+                });
+        }
+    }
+
     /// The app, the files File > Open… and drag and drop read for it in the background, the
     /// host page (`?host=parent`, or `data-host="page"` on the canvas), the browser's
-    /// `prefers-reduced-motion` (it stays
-    /// live, so View ▸ Accessibility ▸ Animation Effects ▸ Use System Setting follows a change),
-    /// and the document title last written to the page.
-    struct Shell(CadApp, crate::upload::Inbox, Option<crate::host::Bridge>, Option<web_sys::MediaQueryList>, Option<String>);
+    /// `prefers-reduced-motion`, the document title last written to the page, and tablet helpers.
+    struct Shell {
+        app: CadApp,
+        inbox: crate::upload::Inbox,
+        host: Option<crate::host::Bridge>,
+        reduced_motion: Option<web_sys::MediaQueryList>,
+        title: Option<String>,
+        viewport_lock: crate::viewport_lock::ViewportLock,
+        perf: PerfHud,
+    }
 
     impl eframe::App for Shell {
-        /// Runs one frame: takes in files dropped on or picked for the page, drains the background
-        /// uploads, follows the browser's reduced-motion setting, runs the app, writes the browser
-        /// document title when it changed (so the tab and an embedding page name the open
-        /// drawing), and reports unsaved changes and failed opens to that page.
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-            // Background reads are consume-based and run on hidden ticks too. Dropped files are
-            // input and are read from `ui` only.
-            let bridge = self.2.as_ref();
-            self.1.drain(&mut self.0, |app| report_open_error(app, bridge));
-            self.0.system_animations = self.3.as_ref().map(|reduced| !reduced.matches());
-            self.0.logic(ctx);
-            report_open_error(&mut self.0, self.2.as_ref());
-            crate::file_providers::publish(&self.0.file_providers);
-            let drawing = self.0.session.state().ok();
-            crate::push_title(&mut self.4, drawing.map(|d| d.title.as_str()), drawing.is_some_and(|d| d.is_dirty()), set_page_title);
-            // The crate suppresses duplicates, so reporting after every logic callback
-            // (including a hidden tab's) is idempotent and keeps the parent's guard current.
-            if let Some(bridge) = &self.2 {
-                bridge.report_dirty(&self.0);
+            let bridge = self.host.as_ref();
+            self.inbox.drain(&mut self.app, |app| report_open_error(app, bridge));
+            self.app.system_animations = self.reduced_motion.as_ref().map(|reduced| !reduced.matches());
+            self.app.logic(ctx);
+            report_open_error(&mut self.app, self.host.as_ref());
+            crate::file_providers::publish(&self.app.file_providers);
+            let drawing = self.app.session.state().ok();
+            crate::push_title(&mut self.title, drawing.map(|d| d.title.as_str()), drawing.is_some_and(|d| d.is_dirty()), set_page_title);
+            if let Some(bridge) = &self.host {
+                bridge.report_dirty(&self.app);
             }
-            self.0.close_path(ctx);
+            self.app.close_path(ctx);
         }
-        /// Forward raw input to the web `CadApp` and hand the frame's root values to the UI runtime.
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-            self.0.raw_input_hook(ctx, raw);
-            self.0.before_input(ctx);
+            if self.viewport_lock.blocks_zoom() {
+                raw.events.retain(|ev| match ev {
+                    egui::Event::Zoom(_) => false,
+                    egui::Event::MouseWheel { modifiers, .. } if modifiers.ctrl || modifiers.command || modifiers.mac_cmd => false,
+                    _ => true,
+                });
+            }
+            self.app.raw_input_hook(ctx, raw);
+            self.app.before_input(ctx);
         }
-        /// Preferences and validated panel placement survive reloads; egui memory is not kept.
         fn save(&mut self, storage: &mut dyn eframe::Storage) {
-            storage.set_string(cadcraft_ui_egui::options::PROFILE_KEY, self.0.profile_json());
-            storage.set_string(cadcraft_ui_egui::PREFS_KEY, self.0.prefs_json());
-            match crate::panel_layout::save(&self.0.ui) {
+            storage.set_string(cadcraft_ui_egui::options::PROFILE_KEY, self.app.profile_json());
+            storage.set_string(cadcraft_ui_egui::PREFS_KEY, self.app.prefs_json());
+            match crate::panel_layout::save(&self.app.ui) {
                 Ok(layout) => storage.set_string(crate::panel_layout::KEY, layout),
                 Err(error) => log::warn!("panel layout was not saved: {error}"),
             }
@@ -78,17 +124,32 @@ mod web {
         fn persist_egui_memory(&self) -> bool {
             false
         }
-        /// On the first pass consume files dropped on the page, then delegate drawing to `CadApp::ui`.
         fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-            let first_pass = ui.ctx().current_pass_index() == 0;
+            let ctx = ui.ctx().clone();
+            let first_pass = ctx.current_pass_index() == 0;
             if first_pass {
-                // `take_dropped` consumes the raw list; a second pass or hidden tick cannot
-                // re-read the same file.
-                self.1.take_dropped(ui.ctx());
+                self.inbox.take_dropped(&ctx);
             }
-            self.0.ui(ui);
-            report_open_error(&mut self.0, self.2.as_ref());
-            crate::file_providers::publish(&self.0.file_providers);
+            if let Ok(state) = self.app.session.state_mut() {
+                let mut v = state.view();
+                if self.viewport_lock.enforce(&mut v) {
+                    state.set_view_quiet(v);
+                }
+            }
+            self.app.ui(ui);
+            let current_view = if let Ok(state) = self.app.session.state_mut() {
+                let mut v = state.view();
+                if self.viewport_lock.enforce(&mut v) {
+                    state.set_view_quiet(v);
+                }
+                Some(state.view())
+            } else {
+                None
+            };
+            self.viewport_lock.draw_bar(&ctx, current_view);
+            self.perf.draw(&ctx, self.app.canvas.build_ms, self.app.canvas.draw_ms);
+            report_open_error(&mut self.app, self.host.as_ref());
+            crate::file_providers::publish(&self.app.file_providers);
         }
     }
 
@@ -183,24 +244,29 @@ mod web {
         let app_bridge = bridge.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+            let q = query();
             let mut options = eframe::WebOptions::default();
-            if query().contains("webgl")
-                && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
-            {
-                create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+            if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
+                create.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
+                if q.contains("webgl") {
+                    create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+                }
             }
+            let canvas_for_guards = canvas.clone();
             let result = eframe::WebRunner::new()
                 .start(
                     canvas,
                     options,
                     Box::new(move |cc| {
                         cadcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
+                        cc.egui_ctx.all_styles_mut(|s| s.animation_time = 0.14);
+                        if let Some(scale) = crate::tablet::parse_scale(&q) {
+                            cc.egui_ctx.set_zoom_factor(scale);
+                        }
                         // Embedded, the host sends the drawing: start on the Start tab, not Drawing1.
                         let session = if app_bridge.is_some() { Session::empty() } else { Session::new() };
                         let control = crate::api::install(cc.egui_ctx.clone());
                         let mut app = CadApp::new(session, services()).with_control(control);
-                        // The provider capability is independent of the parent and same-document host modes.
-                        // Avoid two hosts competing for the same Save command.
                         if app_bridge.is_none() {
                             if let Err(error) = crate::file_providers::install(app.file_providers.clone(), cc.egui_ctx.clone()) {
                                 log::error!("file provider capability could not be installed: {error:?}");
@@ -219,19 +285,14 @@ mod web {
                         {
                             log::warn!("panel layout was not restored: {error}");
                         }
-                        // `?cpu`: no render state for the app, so the canvas draws with egui shapes.
-                        if !crate::wants_cpu(&query())
+                        if !crate::wants_cpu(&q)
                             && let Some(rs) = &cc.wgpu_render_state
                         {
-                            // eframe's web runner has no stencil buffer: clipped layout
-                            // viewports stay in the layout's display list.
                             app.set_wgpu(rs, None);
                         }
-                        if query().contains("sample") {
+                        if q.contains("sample") {
                             let _ = app.run("ui.sample", serde_json::json!({}));
                         }
-                        // No paths on the web: OPEN asks the browser's file picker, which reads the
-                        // chosen file in the background (`upload.rs`), so the picker returns none.
                         let inbox = crate::upload::Inbox::new(&cc.egui_ctx);
                         let picker = inbox.clone();
                         app.services.pick_open = Some(Box::new(move || {
@@ -243,7 +304,15 @@ mod web {
                             bridge.post_ready();
                         });
                         let reduced_motion = web_sys::window().and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten());
-                        Ok(Box::new(Shell(app, inbox, host, reduced_motion, None)))
+                        Ok(Box::new(Shell {
+                            app,
+                            inbox,
+                            host,
+                            reduced_motion,
+                            title: None,
+                            viewport_lock: crate::viewport_lock::ViewportLock::from_query(&q),
+                            perf: PerfHud::new(crate::tablet::wants_perf(&q)),
+                        }))
                     }),
                 )
                 .await;
@@ -252,7 +321,10 @@ mod web {
             }
             if let Some(el) = document.get_element_by_id(LOADING_ID) {
                 match result {
-                    Ok(()) => el.remove(),
+                    Ok(()) => {
+                        el.remove();
+                        crate::tablet::install_tablet_guards(&canvas_for_guards);
+                    }
                     Err(e) => {
                         el.set_inner_html(&format!("<p>CADCraft failed to start: {e:?}</p><p>A browser with WebGPU or WebGL2 is required.</p>"))
                     }

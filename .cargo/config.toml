@@ -1,2 +1,9 @@
 [alias]
 xtask = "run --package xtask --"
+
+[target.wasm32-unknown-unknown]
+# Enable 128-bit WASM SIMD and modern memory instructions (iPadOS Safari & Android Chrome)
+# for faster 2D CAD tessellation, snaps, constraint solving, and GPU vertex uploads.
+rustflags = [
+  "-C", "target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext",
+]
