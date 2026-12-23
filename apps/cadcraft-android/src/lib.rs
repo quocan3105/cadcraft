@@ -444,8 +444,6 @@ mod android_app {
 
         let mut options = eframe::NativeOptions {
             android_app: Some(app),
-            hardware_acceleration: eframe::HardwareAcceleration::Required,
-            vsync: true,
             ..Default::default()
         };
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
