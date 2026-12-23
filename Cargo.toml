@@ -129,6 +129,14 @@ lto = "thin"
 codegen-units = 16
 debug = 0
 
+[profile.android-release]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+strip = "symbols"
+
 # PDF backends for craft-pdf: pinned to the same reviewed craft-libs revision as craft-pdf itself
 # (Cargo ignores dependency-local patches).
 [patch.crates-io]
