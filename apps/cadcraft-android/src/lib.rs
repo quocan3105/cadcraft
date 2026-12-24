@@ -11,7 +11,10 @@
 //!   desktop `guarded_logic`/`guarded_ui` + clean `on_exit` shutdown.
 //! - Mouse, S Pen (hover, side button) and input-method text winit does not forward (`input`), clicks, drags, right
 //!   clicks and two-finger navigation made of touches (`touch`), and the fast cores for the interface (`cores`).
+//! - Autosave with Drawing Recovery, also whenever the app leaves the screen: Android ends it there without a word.
 
+#[cfg(any(target_os = "android", test))]
+mod bar;
 #[cfg(any(target_os = "android", test))]
 mod cores;
 #[cfg(any(target_os = "android", test))]
@@ -35,6 +38,7 @@ mod android_app {
     use cadcraft_engine::{Session, View};
     use cadcraft_ui_egui::{CadApp, Services};
 
+    use crate::bar::{self, Bar, button};
     use crate::cores::Cores;
     use crate::input::{Input, Pipe};
 
@@ -196,7 +200,7 @@ mod android_app {
         bg_rx: mpsc::Receiver<BgEvent>,
         watcher_stop: Arc<AtomicBool>,
         viewport_lock: ViewportLock,
-        ui_scale: f32,
+        bar: Bar,
         show_perf: bool,
         last_frame: Instant,
         ema_dt_ms: f64,
@@ -208,6 +212,8 @@ mod android_app {
         android: AndroidApp,
         keyboard: bool,
         cores: Option<Cores>,
+        /// The app has just left the screen, or another window is in front of it.
+        leaving: bool,
     }
 
     impl AndroidShell {
@@ -245,13 +251,17 @@ mod android_app {
             if let Some(prefs) = cc.storage.and_then(|s| s.get_string(cadcraft_ui_egui::PREFS_KEY)) {
                 cad.load_prefs(&prefs);
             }
+            if let Some(prefs) = cc.storage.and_then(|s| s.get_string(cadcraft_ui_egui::autosave::PREFS_KEY)) {
+                cadcraft_ui_egui::autosave::load_prefs(&prefs);
+            }
+            cad.enable_autosave(&internal_root.join("Config").join("autosave"));
             if let Some(rs) = &cc.wgpu_render_state {
                 let stencil = eframe::egui_wgpu::depth_format_from_bits(0, STENCIL_BITS);
                 cad.set_wgpu(rs, stencil);
             }
 
-            let ui_scale = 0.95_f32;
-            cc.egui_ctx.set_zoom_factor(ui_scale);
+            let bar = cc.storage.and_then(|s| s.get_string(Bar::KEY)).map(|json| Bar::from_json(&json)).unwrap_or_default();
+            cc.egui_ctx.set_zoom_factor(bar.scale());
 
             let watcher_stop = Arc::new(AtomicBool::new(false));
             let mut watch_dirs = vec![fast_inbox];
@@ -271,7 +281,7 @@ mod android_app {
                 bg_rx,
                 watcher_stop,
                 viewport_lock: ViewportLock::default(),
-                ui_scale,
+                bar,
                 show_perf: false,
                 last_frame: Instant::now(),
                 ema_dt_ms: 8.3,
@@ -282,6 +292,7 @@ mod android_app {
                 keyboard: false,
                 // After the threads started above, which keep every core.
                 cores: Cores::claim(),
+                leaving: false,
             }
         }
 
@@ -301,199 +312,176 @@ mod android_app {
         }
 
         fn draw_tablet_bar(&mut self, ctx: &egui::Context, current: Option<View>) {
-            let active_fill = egui::Color32::from_rgb(16, 128, 96);
-            let idle_fill = egui::Color32::from_rgba_unmultiplied(26, 31, 38, 225);
-            let text_col = egui::Color32::from_rgb(235, 242, 248);
-
-            egui::Area::new(egui::Id::new("cadcraft_android_bar"))
-                .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(10.0, -34.0))
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgba_unmultiplied(16, 20, 25, 220))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if ui.add(egui::Button::new(egui::RichText::new("Open").size(11.5).color(text_col)).fill(idle_fill)).clicked() {
-                                    let _ = std::fs::write(&self.trigger_open, b"cad");
-                                }
-                                let angle_label = if self.viewport_lock.lock_angle {
-                                    format!("Lock {:.0} deg", wrap_deg(self.viewport_lock.angle_deg))
-                                } else {
-                                    let cur = current.map_or(0.0, |v| wrap_deg(v.twist.to_degrees() as f32));
-                                    format!("{:.0} deg", cur)
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(egui::RichText::new(angle_label).size(11.5).color(text_col))
-                                            .fill(if self.viewport_lock.lock_angle { active_fill } else { idle_fill }),
-                                    )
-                                    .clicked()
-                                {
-                                    self.viewport_lock.angle_popup = !self.viewport_lock.angle_popup;
-                                }
-                                let zl = if self.viewport_lock.blocks_zoom() { "Lock Zoom" } else { "Zoom" };
-                                if ui
-                                    .add(
-                                        egui::Button::new(egui::RichText::new(zl).size(11.5).color(text_col))
-                                            .fill(if self.viewport_lock.blocks_zoom() { active_fill } else { idle_fill }),
-                                    )
-                                    .clicked()
-                                {
-                                    if self.viewport_lock.lock_view {
-                                        self.viewport_lock.lock_view = false;
-                                        self.viewport_lock.locked_center = None;
-                                    }
-                                    self.viewport_lock.lock_zoom = !self.viewport_lock.lock_zoom;
-                                    self.viewport_lock.locked_height = if self.viewport_lock.lock_zoom { current.map(|v| v.height) } else { None };
-                                }
-                                let vl = if self.viewport_lock.lock_view { "Lock Frame" } else { "Frame" };
-                                if ui
-                                    .add(
-                                        egui::Button::new(egui::RichText::new(vl).size(11.5).color(text_col))
-                                            .fill(if self.viewport_lock.lock_view { active_fill } else { idle_fill }),
-                                    )
-                                    .clicked()
-                                {
-                                    self.viewport_lock.lock_view = !self.viewport_lock.lock_view;
-                                    if self.viewport_lock.lock_view {
-                                        if let Some(v) = current {
-                                            self.viewport_lock.lock_angle = true;
-                                            self.viewport_lock.angle_deg = wrap_deg(v.twist.to_degrees() as f32);
-                                            self.viewport_lock.lock_zoom = true;
-                                            self.viewport_lock.locked_height = Some(v.height);
-                                            self.viewport_lock.locked_center = Some((v.center.x, v.center.y));
-                                        }
-                                    } else {
-                                        self.viewport_lock.locked_center = None;
-                                    }
-                                }
-                                // What a drawing command needs from a keyboard, for a tablet without one.
-                                for (label, key) in [("Esc", egui::Key::Escape), ("Enter", egui::Key::Enter)] {
-                                    if ui.add(egui::Button::new(egui::RichText::new(label).size(11.5).color(text_col)).fill(idle_fill)).clicked() {
-                                        self.taps.push(key);
-                                    }
-                                }
-                                let keys = egui::Button::new(egui::RichText::new("Keys").size(11.5).color(text_col));
-                                if ui.add(keys.fill(if self.keyboard { active_fill } else { idle_fill })).clicked() {
-                                    self.keyboard = !self.keyboard;
-                                    if self.keyboard {
-                                        self.android.show_soft_input(true);
-                                    } else {
-                                        self.android.hide_soft_input(false);
-                                    }
-                                }
-                                if ui.add(egui::Button::new(egui::RichText::new("UI-").size(11.0).color(text_col)).fill(idle_fill)).clicked() {
-                                    self.ui_scale = (self.ui_scale - 0.05).clamp(0.75, 1.5);
-                                    ctx.set_zoom_factor(self.ui_scale);
-                                }
-                                if ui.add(egui::Button::new(egui::RichText::new("UI+").size(11.0).color(text_col)).fill(idle_fill)).clicked() {
-                                    self.ui_scale = (self.ui_scale + 0.05).clamp(0.75, 1.5);
-                                    ctx.set_zoom_factor(self.ui_scale);
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(egui::RichText::new("FPS").size(11.0).color(text_col))
-                                            .fill(if self.show_perf { active_fill } else { idle_fill }),
-                                    )
-                                    .clicked()
-                                {
-                                    self.show_perf = !self.show_perf;
-                                }
-                            });
-                        });
-                });
-
-            if self.viewport_lock.angle_popup {
-                egui::Area::new(egui::Id::new("cadcraft_android_angle_popup"))
-                    .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(10.0, -70.0))
-                    .order(egui::Order::Foreground)
-                    .show(ctx, |ui| {
-                        egui::Frame::NONE
-                            .fill(egui::Color32::from_rgba_unmultiplied(22, 26, 32, 245))
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| {
-                                ui.set_min_width(210.0);
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut self.viewport_lock.lock_angle, egui::RichText::new("Lock Angle").color(text_col));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("X").clicked() {
-                                            self.viewport_lock.angle_popup = false;
-                                        }
-                                    });
-                                });
-                                ui.horizontal(|ui| {
-                                    let resp = ui.add(
-                                        egui::DragValue::new(&mut self.viewport_lock.angle_deg).range(-180.0..=180.0).speed(1.0).suffix(" deg"),
-                                    );
-                                    if resp.changed() {
-                                        self.viewport_lock.angle_deg = wrap_deg(self.viewport_lock.angle_deg);
-                                        self.viewport_lock.lock_angle = true;
-                                    }
-                                    if let Some(v) = current
-                                        && ui.small_button("Current").clicked()
-                                    {
-                                        self.viewport_lock.angle_deg = wrap_deg(v.twist.to_degrees() as f32);
-                                        self.viewport_lock.lock_angle = true;
-                                    }
-                                });
-                                ui.horizontal_wrapped(|ui| {
-                                    for preset in [0.0_f32, -45.0, -30.0, -15.0, 15.0, 30.0, 45.0, 90.0] {
-                                        if ui.small_button(format!("{preset:.0}")).clicked() {
-                                            self.viewport_lock.angle_deg = preset;
-                                            self.viewport_lock.lock_angle = true;
-                                        }
-                                    }
-                                });
-                            });
-                    });
+            // The start page has its own Open, and the rest of the bar is of no use there.
+            let Some(drawing) = self.cad.canvas.rect.filter(|_| current.is_some() && !self.cad.ui.start_tab) else { return };
+            let mut bar = std::mem::take(&mut self.bar);
+            let mut larger = 0.0;
+            let place = bar.show(ctx, drawing, |ui, folded| larger = self.bar_buttons(ui, folded, current));
+            if larger != 0.0 {
+                bar.rescale(larger);
+                ctx.set_zoom_factor(bar.scale());
             }
-
+            self.bar = bar;
+            if self.viewport_lock.angle_popup {
+                bar::popup(ctx, drawing, place, 120.0, |ui| self.angle_popup(ui, current));
+            }
             if self.show_perf {
-                let dt = (self.last_frame.elapsed().as_secs_f64() * 1000.0).clamp(1.0, 250.0);
-                self.last_frame = Instant::now();
-                self.ema_dt_ms = self.ema_dt_ms * 0.85 + dt * 0.15;
-                let fps = 1000.0 / self.ema_dt_ms.max(0.1);
-                let text = format!(
-                    "ARM64 Vulkan · {fps:.0} fps · {:.1} ms (build {:.1} / draw {:.1}) · RSS {}M",
-                    self.ema_dt_ms,
-                    self.cad.canvas.build_ms,
-                    self.cad.canvas.draw_ms,
-                    current_rss_mib(),
-                );
-                egui::Area::new(egui::Id::new("cadcraft_android_perf"))
-                    .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 36.0))
-                    .order(egui::Order::Foreground)
-                    .interactable(false)
-                    .show(ctx, |ui| {
-                        egui::Frame::NONE
-                            .fill(egui::Color32::from_rgba_unmultiplied(12, 16, 20, 215))
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new(text).monospace().size(11.0).color(egui::Color32::from_rgb(90, 232, 175)));
-                            });
-                    });
+                self.show_counter(ctx, drawing);
+            }
+        }
+
+        /// What is on the bar. Returns by how much the interface is to grow.
+        fn bar_buttons(&mut self, ui: &mut egui::Ui, folded: bool, current: Option<View>) -> f32 {
+            // What a drawing command needs from a keyboard, for a tablet without one: on the folded bar too.
+            for (label, key) in [("Esc", egui::Key::Escape), ("Enter", egui::Key::Enter)] {
+                if button(ui, label, false) {
+                    self.taps.push(key);
+                }
+            }
+            if button(ui, "Keys", self.keyboard) {
+                self.keyboard = !self.keyboard;
+                if self.keyboard {
+                    self.android.show_soft_input(true);
+                } else {
+                    self.android.hide_soft_input(false);
+                }
+            }
+            if folded {
+                return 0.0;
+            }
+            if button(ui, "Open", false) {
+                let _ = std::fs::write(&self.trigger_open, b"cad");
+            }
+            self.lock_buttons(ui, current);
+            let mut larger = 0.0;
+            if button(ui, "UI-", false) {
+                larger = -0.05;
+            }
+            if button(ui, "UI+", false) {
+                larger = 0.05;
+            }
+            if button(ui, "FPS", self.show_perf) {
+                self.show_perf = !self.show_perf;
+            }
+            larger
+        }
+
+        fn lock_buttons(&mut self, ui: &mut egui::Ui, current: Option<View>) {
+            let lock = &mut self.viewport_lock;
+            let turned = current.map_or(0.0, |v| wrap_deg(v.twist.to_degrees() as f32));
+            let angle = if lock.lock_angle { format!("Lock {:.0} deg", wrap_deg(lock.angle_deg)) } else { format!("{turned:.0} deg") };
+            if button(ui, &angle, lock.lock_angle) {
+                lock.angle_popup = !lock.angle_popup;
+            }
+            if button(ui, if lock.blocks_zoom() { "Lock Zoom" } else { "Zoom" }, lock.blocks_zoom()) {
+                if lock.lock_view {
+                    lock.lock_view = false;
+                    lock.locked_center = None;
+                }
+                lock.lock_zoom = !lock.lock_zoom;
+                lock.locked_height = if lock.lock_zoom { current.map(|v| v.height) } else { None };
+            }
+            if button(ui, if lock.lock_view { "Lock Frame" } else { "Frame" }, lock.lock_view) {
+                lock.lock_view = !lock.lock_view;
+                if lock.lock_view {
+                    if let Some(v) = current {
+                        lock.lock_angle = true;
+                        lock.angle_deg = turned;
+                        lock.lock_zoom = true;
+                        lock.locked_height = Some(v.height);
+                        lock.locked_center = Some((v.center.x, v.center.y));
+                    }
+                } else {
+                    lock.locked_center = None;
+                }
+            }
+        }
+
+        fn angle_popup(&mut self, ui: &mut egui::Ui, current: Option<View>) {
+            let lock = &mut self.viewport_lock;
+            ui.set_min_width(210.0);
+            ui.set_max_width(330.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut lock.lock_angle, egui::RichText::new("Lock Angle").color(bar::TEXT));
+                if button(ui, "Close", false) {
+                    lock.angle_popup = false;
+                }
+            });
+            ui.horizontal(|ui| {
+                let angle = ui.add(egui::DragValue::new(&mut lock.angle_deg).range(-180.0..=180.0).speed(1.0).suffix(" deg"));
+                if angle.changed() {
+                    lock.angle_deg = wrap_deg(lock.angle_deg);
+                    lock.lock_angle = true;
+                }
+                if let Some(v) = current
+                    && button(ui, "Current", false)
+                {
+                    lock.angle_deg = wrap_deg(v.twist.to_degrees() as f32);
+                    lock.lock_angle = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for preset in [0.0_f32, -45.0, -30.0, -15.0, 15.0, 30.0, 45.0, 90.0] {
+                    if button(ui, &format!("{preset:.0}"), false) {
+                        lock.angle_deg = preset;
+                        lock.lock_angle = true;
+                    }
+                }
+            });
+        }
+
+        fn show_counter(&mut self, ctx: &egui::Context, drawing: egui::Rect) {
+            let dt = (self.last_frame.elapsed().as_secs_f64() * 1000.0).clamp(1.0, 250.0);
+            self.last_frame = Instant::now();
+            self.ema_dt_ms = self.ema_dt_ms * 0.85 + dt * 0.15;
+            let fps = 1000.0 / self.ema_dt_ms.max(0.1);
+            let text = format!(
+                "ARM64 Vulkan · {fps:.0} fps · {:.1} ms (build {:.1} / draw {:.1}) · RSS {}M",
+                self.ema_dt_ms,
+                self.cad.canvas.build_ms,
+                self.cad.canvas.draw_ms,
+                current_rss_mib(),
+            );
+            bar::counter(ctx, drawing, text);
+        }
+
+        /// Keeps the work before Android may end the app: it does so to an app off the screen, without a word.
+        fn keep_work(&mut self, frame: &mut eframe::Frame) {
+            if let Some(saver) = &mut self.cad.autosave {
+                let drawings = saver.save_now(&self.cad.session);
+                log::info!("cadcraft-android: leaving the screen, {drawings} drawings autosaved");
+            }
+            if let Some(storage) = frame.storage_mut() {
+                eframe::App::save(self, storage);
+                storage.flush();
             }
         }
     }
 
     impl eframe::App for AndroidShell {
-        fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
             self.drain_bg(ctx);
             self.cad.guarded_logic(ctx);
+            if std::mem::take(&mut self.leaving) {
+                self.keep_work(frame);
+            }
+            if std::mem::take(&mut self.cad.quit_requested) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             self.cad.close_path(ctx);
         }
 
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+            self.leaving |= raw.events.contains(&egui::Event::WindowFocused(false));
             let messages = self.pipe.as_mut().map(Pipe::read).unwrap_or_default();
-            let asked = self.input.apply(raw, messages, ctx.pixels_per_point());
+            let menu = f64::from(self.cad.options.right_click_hold_ms) / 1000.0;
+            let asked = self.input.apply(raw, messages, ctx.pixels_per_point(), menu);
             if asked.paste {
                 // The window's glue holds the text copied here; it sends a paste next frame.
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::RequestPaste);
+            }
+            if let Some(shown) = asked.keyboard {
+                self.keyboard = shown;
             }
             if let Some(due) = asked.due {
                 ctx.request_repaint_after(Duration::from_secs_f64(due));
@@ -518,6 +506,7 @@ mod android_app {
             storage.set_string(cadcraft_ui_egui::options::PROFILE_KEY, self.cad.profile_json());
             storage.set_string(cadcraft_ui_egui::PREFS_KEY, self.cad.prefs_json());
             storage.set_string(cadcraft_ui_egui::autosave::PREFS_KEY, cadcraft_ui_egui::autosave::prefs_json());
+            storage.set_string(Bar::KEY, self.bar.json());
         }
 
         fn persist_egui_memory(&self) -> bool {

@@ -14,7 +14,7 @@ pub(crate) enum Message {
     /// `m x y buttons`: the mouse moved, or its buttons (Android's bits) changed.
     Mouse { at: [f32; 2], buttons: u32 },
     /// `w x y right up`: wheel steps.
-    Wheel { by: [f32; 2] },
+    Wheel { at: [f32; 2], by: [f32; 2] },
     /// `s x y dx dy`: two fingers moved on a touchpad.
     Swipe { by: [f32; 2] },
     /// `z factor`: a pinch on a touchpad.
@@ -33,6 +33,8 @@ pub(crate) enum Message {
     Text(String),
     /// `d count`: characters an input method took back.
     Delete(usize),
+    /// `k 1` or `k 0`: the on-screen keyboard came or went.
+    Keyboard(bool),
 }
 
 impl Message {
@@ -42,10 +44,7 @@ impl Message {
         let mut number = || fields.next()?.parse::<f32>().ok().filter(|n| n.is_finite());
         Some(match kind {
             "m" => Self::Mouse { at: [number()?, number()?], buttons: number()? as u32 },
-            "w" => {
-                let _at = [number()?, number()?];
-                Self::Wheel { by: [number()?, number()?] }
-            }
+            "w" => Self::Wheel { at: [number()?, number()?], by: [number()?, number()?] },
             "s" => {
                 let _at = [number()?, number()?];
                 Self::Swipe { by: [number()?, number()?] }
@@ -58,6 +57,7 @@ impl Message {
             "u" => Self::PenUp,
             "t" => Self::Text(from_hex(fields.next()?)?),
             "d" => Self::Delete(fields.next()?.parse().ok()?),
+            "k" => Self::Keyboard(number()? != 0.0),
             _ => return None,
         })
     }
@@ -139,12 +139,17 @@ impl Pipe {
 pub(crate) struct Asked {
     /// The paste chord went down: the window's clipboard text is wanted as a paste.
     pub(crate) paste: bool,
+    /// Whether the on-screen keyboard is there now, if that changed.
+    pub(crate) keyboard: Option<bool>,
     /// The next frame must come within this many seconds.
     pub(crate) due: Option<f64>,
 }
 
 /// How long a touch may come after the pen's first reading of the contact and still be the pen's, in seconds.
 const TOUCH_AFTER_PEN: f64 = 1.0;
+
+/// How much longer than the menu needs a right click is held for it, in seconds.
+const HELD_LONGER: f64 = 0.05;
 
 /// The input state held from frame to frame.
 #[derive(Debug, Default)]
@@ -158,9 +163,9 @@ pub(crate) struct Input {
     pen_touched_at: f64,
     /// Where the pen hovers.
     hover: Option<Pos2>,
-    /// The pen's side button is held, and nothing was touched with it yet.
+    /// The pen's side button is held; since when, if nothing was touched with it yet.
     barrel: bool,
-    barrel_unused: bool,
+    barrel_unused: Option<f64>,
     touches: Touches,
 }
 
@@ -176,8 +181,9 @@ impl Input {
     }
 
     /// Completes the frame's input: gives winit's events the modifiers held, makes clicks and drags of its touches
-    /// (`touch`), then adds `messages`. `pixels` is the window's pixels per point.
-    pub(crate) fn apply(&mut self, raw: &mut RawInput, messages: Vec<Message>, pixels: f32) -> Asked {
+    /// (`touch`), and adds `messages`. `pixels` is the window's pixels per point, `menu` how long the right button must be
+    /// held for a menu, in seconds.
+    pub(crate) fn apply(&mut self, raw: &mut RawInput, messages: Vec<Message>, pixels: f32, menu: f64) -> Asked {
         let mut asked = Asked::default();
         self.add_modifiers(raw, &mut asked);
         let now = raw.time.unwrap_or(0.0);
@@ -195,10 +201,14 @@ impl Input {
         }
         let pens = self.pens(raw, now);
         let modifiers = self.modifiers();
-        self.touches.apply(&mut raw.events, &pens, barrel, modifiers, now);
+        self.touches.apply(&mut raw.events, &pens, barrel, menu + HELD_LONGER, modifiers, now);
         for message in messages {
-            self.add(message, raw, pixels.max(0.1));
+            if let Message::Keyboard(shown) = message {
+                asked.keyboard = Some(shown);
+            }
+            self.add(message, raw, pixels.max(0.1), menu, now);
         }
+        self.touches.send(&mut raw.events, now);
         asked.due = self.touches.due(now);
         asked
     }
@@ -269,7 +279,7 @@ impl Input {
         }
     }
 
-    fn add(&mut self, message: Message, raw: &mut RawInput, pixels: f32) {
+    fn add(&mut self, message: Message, raw: &mut RawInput, pixels: f32, menu: f64, now: f64) {
         let point = |[x, y]: [f32; 2]| pos2(x / pixels, y / pixels);
         let modifiers = self.modifiers();
         match message {
@@ -285,13 +295,17 @@ impl Input {
                 }
             }
             // Android counts right as positive; egui moves the content, which goes left.
-            Message::Wheel { by: [right, up] } => raw.events.push(Event::MouseWheel {
-                unit: MouseWheelUnit::Line,
-                delta: vec2(-right, up),
-                phase: TouchPhase::Move,
-                source: MouseWheelSource::Wheel,
-                modifiers,
-            }),
+            Message::Wheel { at, by: [right, up] } => {
+                // The wheel can turn before the mouse has moved at all, and works where it is.
+                move_pointer(raw, point(at), true);
+                raw.events.push(Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: vec2(-right, up),
+                    phase: TouchPhase::Move,
+                    source: MouseWheelSource::Wheel,
+                    modifiers,
+                });
+            }
             Message::Swipe { by: [dx, dy] } => raw.events.push(Event::MouseWheel {
                 unit: MouseWheelUnit::Point,
                 delta: vec2(dx / pixels, dy / pixels),
@@ -302,30 +316,33 @@ impl Input {
             Message::Pinch(factor) => raw.events.push(Event::Zoom(factor)),
             Message::Hover { at } => {
                 self.hover = Some(point(at));
-                move_pointer(raw, point(at), true);
+                // A click still under way stays where it is.
+                if !self.touches.busy() {
+                    move_pointer(raw, point(at), true);
+                }
             }
             Message::Gone => {
                 self.hover = None;
-                if self.buttons == 0 {
+                if self.touches.busy() {
+                    self.touches.leave();
+                } else if self.buttons == 0 {
                     raw.events.push(Event::PointerGone);
                 }
             }
-            // Pressed and let go in the air, the side button is a right click where the pen points.
+            // Pressed and let go in the air, the side button is a right click where the pen points, as long as it was held.
             Message::Barrel(down) => {
                 self.barrel = down;
                 if down {
-                    self.barrel_unused = true;
-                } else if std::mem::take(&mut self.barrel_unused)
+                    self.barrel_unused = Some(now);
+                } else if let Some(since) = self.barrel_unused.take()
                     && let Some(pos) = self.hover
                 {
-                    raw.events.push(Event::PointerMoved(pos));
-                    for pressed in [true, false] {
-                        raw.events.push(Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers });
-                    }
+                    let held = now >= since + menu;
+                    self.touches.right_click(pos, held.then_some(menu + HELD_LONGER), modifiers, now);
                 }
             }
-            Message::Pen => self.barrel_unused = false,
-            Message::PenUp => {}
+            Message::Pen => self.barrel_unused = None,
+            Message::PenUp | Message::Keyboard(_) => {}
             Message::Text(text) => {
                 for (nr, line) in text.split('\n').enumerate() {
                     if nr > 0 {
@@ -392,8 +409,12 @@ mod tests {
     }
 
     fn run(input: &mut Input, events: Vec<Event>, lines: &str) -> (Vec<Event>, Asked) {
-        let mut raw = RawInput { events, ..Default::default() };
-        let asked = input.apply(&mut raw, take_messages(&mut lines.as_bytes().to_vec()), 2.0);
+        run_at(input, events, lines, 0.0)
+    }
+
+    fn run_at(input: &mut Input, events: Vec<Event>, lines: &str, now: f64) -> (Vec<Event>, Asked) {
+        let mut raw = RawInput { events, time: Some(now), ..Default::default() };
+        let asked = input.apply(&mut raw, take_messages(&mut lines.as_bytes().to_vec()), 2.0, 0.25);
         (raw.events, asked)
     }
 
@@ -471,13 +492,29 @@ mod tests {
 
     #[test]
     fn the_side_button_in_the_air_is_a_right_click_where_the_pen_points() {
+        let button = |pressed| Event::PointerButton { pos: pos2(2.0, 2.0), button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        let click = [Event::PointerMoved(pos2(2.0, 2.0)), button(true)];
         let mut input = Input::default();
-        assert!(pressed(&run(&mut input, vec![], "h 4 4\nb 1\n").0).is_empty());
-        let (events, _) = run(&mut input, vec![], "b 0\n");
-        assert_eq!(events.first(), Some(&Event::PointerMoved(pos2(2.0, 2.0))));
-        assert_eq!(pressed(&events), [PointerButton::Secondary]);
+        assert!(pressed(&run_at(&mut input, vec![], "h 4 4\nb 1\n", 1.0).0).is_empty());
+        // A quick click: Enter.
+        assert_eq!(run_at(&mut input, vec![], "b 0\n", 1.125).0, click);
+        assert_eq!(run_at(&mut input, vec![], "", 1.13), (vec![button(false)], Asked::default()));
+        // A long one, for the menu. The pen trembles and leaves meanwhile, which must not make a drag of it.
+        run_at(&mut input, vec![], "b 1\n", 2.0);
+        assert_eq!(run_at(&mut input, vec![], "b 0\n", 2.5).0, click);
+        let (events, asked) = run_at(&mut input, vec![], "h 40 40\nx\n", 2.625);
+        assert!(events.is_empty() && asked.due.is_some_and(|due| due > 0.0), "{events:?} {asked:?}");
+        assert_eq!(run_at(&mut input, vec![], "", 2.875).0, [button(false)]);
+        assert_eq!(run_at(&mut input, vec![], "", 2.88), (vec![Event::PointerGone], Asked::default()));
         // Touching with it held is the click already.
-        assert!(pressed(&run(&mut input, vec![], "b 1\np\nu\nb 0\n").0).is_empty());
+        assert!(pressed(&run_at(&mut input, vec![], "h 4 4\nb 1\np\nu\nb 0\n", 3.0).0).is_empty());
+    }
+
+    #[test]
+    fn the_wheel_works_where_the_mouse_is_before_it_has_moved() {
+        let (events, _) = run(&mut Input::default(), vec![], "w 20 40 0 1\n");
+        assert_eq!(events.first(), Some(&Event::PointerMoved(pos2(10.0, 20.0))));
+        assert!(matches!(events.get(1), Some(Event::MouseWheel { delta, .. }) if *delta == vec2(0.0, 1.0)), "{events:?}");
     }
 
     #[test]

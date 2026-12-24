@@ -369,6 +369,7 @@ public class MainActivity extends GameActivity {
     @Override
     public void onSoftwareKeyboardVisibilityChanged(boolean visible) {
         super.onSoftwareKeyboardVisibilityChanged(visible);
+        send(visible ? "k 1" : "k 0");
         if (visible) handler.post(padText);
     }
 
