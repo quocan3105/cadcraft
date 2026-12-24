@@ -17,8 +17,17 @@ concurrency:
 jobs:
   # The shell's input handling and the drawing's two-finger navigation, on the host.
   test-input:
+    name: test-input (${{ matrix.package }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: cadcraft-android
+            only: ""
+          - package: cadcraft-ui-egui
+            only: canvas
     permissions:
       contents: read
     env:
@@ -34,15 +43,13 @@ jobs:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          key: cadcraft-android-input-tests
+          key: cadcraft-android-input-tests-${{ matrix.package }}
           cache-on-failure: true
       - name: Check the formatting
-        run: cargo fmt -p cadcraft-android -p cadcraft-ui-egui -- --check
+        run: cargo fmt -p ${{ matrix.package }} -- --check
         continue-on-error: true
-      - name: Test the Android shell's input
-        run: cargo test -p cadcraft-android --lib
-      - name: Test the drawing canvas
-        run: cargo test -p cadcraft-ui-egui --lib canvas
+      - name: Test
+        run: cargo test -p ${{ matrix.package }} --lib ${{ matrix.only }}
 
   build-apk:
     runs-on: ubuntu-latest

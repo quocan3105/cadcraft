@@ -70,9 +70,15 @@ impl Touches {
             self.release(PointerButton::Secondary, modifiers);
             self.stage = Stage::Over;
         }
+        let mut sent = false;
         while let Some(event) = self.queue.pop_front() {
+            if sent && event == Event::PointerGone {
+                self.queue.push_front(event);
+                break;
+            }
             let button = matches!(event, Event::PointerButton { .. });
             events.push(event);
+            sent = true;
             if button {
                 break;
             }
@@ -108,7 +114,11 @@ impl Touches {
             self.release(button, modifiers);
         }
         self.stage = Stage::Over;
-        self.queue.push_back(Event::PointerGone);
+        if self.down.len() == 2 {
+            // egui begins a gesture only where the frame before had a pointer, and keeps it without one.
+            self.queue.push_back(Event::PointerMoved(pos));
+            self.queue.push_back(Event::PointerGone);
+        }
     }
 
     fn moved(&mut self, id: TouchId, pos: Pos2, modifiers: Modifiers) {
@@ -195,17 +205,37 @@ mod tests {
         assert_eq!(touches.due(0.02), None);
     }
 
+    /// One frame through egui: how the gesture it sees moved, and whether a button went down.
+    fn seen(touches: &mut Touches, ctx: &egui::Context, events: Vec<Event>, now: f64) -> (Option<egui::Vec2>, bool) {
+        let mut raw = egui::RawInput { events, time: Some(now), ..Default::default() };
+        touches.apply(&mut raw.events, &[], false, Modifiers::NONE, now);
+        let mut seen = (None, false);
+        let _ = ctx.run_ui(raw, |ui| seen = ui.input(|i| (i.multi_touch().map(|touch| touch.translation_delta), i.pointer.any_down())));
+        seen
+    }
+
     #[test]
-    fn two_fingers_press_nothing() {
-        let mut touches = Touches::default();
-        assert!(frame(&mut touches, vec![touch(1, TouchPhase::Start, 10.0)], false, false, 0.0).is_empty());
-        let mut all = frame(&mut touches, vec![touch(2, TouchPhase::Start, 90.0)], false, false, 0.05);
-        all.extend(frame(&mut touches, vec![touch(1, TouchPhase::Move, 60.0), touch(2, TouchPhase::Move, 140.0)], false, false, 0.1));
-        all.extend(frame(&mut touches, vec![touch(1, TouchPhase::End, 60.0)], false, false, 0.9));
-        // The finger left behind is still the gesture's.
-        all.extend(frame(&mut touches, vec![touch(2, TouchPhase::Move, 200.0), touch(2, TouchPhase::End, 200.0)], false, false, 2.0));
-        assert!(all.iter().all(|event| *event == Event::PointerGone), "{all:?}");
-        assert_eq!(touches.due(2.0), None);
+    fn two_fingers_are_a_gesture_that_presses_nothing() {
+        let (mut touches, ctx) = (Touches::default(), egui::Context::default());
+        let mut frames = vec![
+            seen(&mut touches, &ctx, vec![touch(1, TouchPhase::Start, 10.0)], 0.0),
+            seen(&mut touches, &ctx, vec![touch(2, TouchPhase::Start, 90.0)], 0.05),
+            seen(&mut touches, &ctx, vec![], 0.06),
+        ];
+        assert_eq!(touches.due(0.06), None, "the pointer has left again");
+        let moved = seen(&mut touches, &ctx, vec![touch(1, TouchPhase::Move, 40.0), touch(2, TouchPhase::Move, 120.0)], 0.1);
+        assert_eq!(moved.0, Some(egui::vec2(30.0, 0.0)));
+        // One finger lifts and lands again: the gesture goes on, and the finger left behind does nothing alone.
+        frames.push(seen(&mut touches, &ctx, vec![touch(1, TouchPhase::End, 40.0)], 0.9));
+        frames.push(seen(&mut touches, &ctx, vec![touch(2, TouchPhase::Move, 200.0)], 1.0));
+        frames.push(seen(&mut touches, &ctx, vec![touch(1, TouchPhase::Start, 100.0)], 1.1));
+        frames.push(seen(&mut touches, &ctx, vec![], 1.2));
+        let again = seen(&mut touches, &ctx, vec![touch(1, TouchPhase::Move, 80.0), touch(2, TouchPhase::Move, 180.0)], 1.3);
+        assert_eq!(again.0, Some(egui::vec2(-20.0, 0.0)));
+        frames.push(seen(&mut touches, &ctx, vec![touch(1, TouchPhase::End, 80.0), touch(2, TouchPhase::End, 180.0)], 1.4));
+        frames.push(seen(&mut touches, &ctx, vec![], 1.5));
+        assert!(!moved.1 && !again.1 && frames.iter().all(|(_, pressed)| !pressed), "{frames:?}");
+        assert_eq!(touches.due(1.5), None);
     }
 
     #[test]

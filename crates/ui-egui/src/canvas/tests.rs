@@ -832,7 +832,8 @@ fn two_fingers_move_and_zoom_the_drawing() {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))),
             time: Some(time),
-            events: (0..).zip(fingers).map(touch).collect(),
+            // A touch screen's first finger is the pointer too, without which egui sees no gesture.
+            events: (0..).zip(fingers).map(touch).chain([egui::Event::PointerMoved(fingers[0])]).collect(),
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw, |ui| {
