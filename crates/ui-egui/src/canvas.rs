@@ -342,11 +342,13 @@ fn navigate_canvas(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>) ->
     ui.input(|i| {
         for event in &i.raw.events {
             if let egui::Event::MouseWheel { unit, .. } = event {
-                app.canvas.scroll_pans = cfg!(target_os = "macos") && *unit == egui::MouseWheelUnit::Point;
+                app.canvas.scroll_pans = cfg!(any(target_os = "macos", target_os = "android")) && *unit == egui::MouseWheelUnit::Point;
             }
         }
     });
-    handle_scroll_zoom(app, ui, nav, inside);
+    if !handle_two_fingers(app, ui, nav) {
+        handle_scroll_zoom(app, ui, nav, inside);
+    }
     handle_button_navigation(app, nav, inside);
     if nav.response.dragged_by(egui::PointerButton::Primary) && app.session.realtime_zoom_active() {
         let _ = app.session.realtime_zoom(f64::from(nav.response.drag_delta().y));
@@ -371,6 +373,30 @@ fn navigate_canvas(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>) ->
         return None;
     }
     Some((inside, on_menu))
+}
+
+/// Two fingers on a touch screen: the drawing follows them, and a pinch zooms about the point between them. The pointer
+/// need not be over the drawing, since fingers do not hover. False when no such gesture is on this view.
+fn handle_two_fingers(app: &mut CadApp, ui: &egui::Ui, nav: &Navigation<'_>) -> bool {
+    let Some(touch) = ui.input(|i| i.multi_touch()) else { return false };
+    if !nav.rect.contains(touch.center_pos) || ui.ctx().layer_id_at(touch.center_pos) != Some(ui.layer_id()) {
+        return false;
+    }
+    if touch.translation_delta != egui::Vec2::ZERO
+        && let Ok(st) = app.session.state_mut()
+    {
+        let view = st.view();
+        st.set_view_quiet(cadcraft_engine::View {
+            center: view.center - nav.xf.screen_delta_to_world(touch.translation_delta),
+            height: view.height,
+            twist: view.twist,
+        });
+    }
+    if (touch.zoom_delta - 1.0).abs() > 1e-4 {
+        let between = nav.xf.to_world(touch.center_pos - touch.translation_delta);
+        let _ = app.session.zoom_about(f64::from(touch.zoom_delta), between);
+    }
+    true
 }
 
 fn handle_scroll_zoom(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>, inside: bool) {

@@ -36,3 +36,7 @@ log = { workspace = true }
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { workspace = true, features = ["persistence", "wgpu", "android-game-activity"] }
 android-activity = { version = "0.6", features = ["game-activity"] }
+# The input pipe (src/input.rs) and the threads' cores and priorities (src/cores.rs) without `unsafe`. Already in Cargo.lock.
+rustix = { version = "1.1.6", features = ["std", "event", "fs", "process", "thread"] }
+# Android gives a library loaded by an app no initial-exec thread-locals, so mimalloc must not ask for them.
+mimalloc = { version = "0.1.52", default-features = false, features = ["local_dynamic_tls"] }

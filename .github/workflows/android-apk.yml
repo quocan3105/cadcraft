@@ -4,7 +4,7 @@ name: Android Tab S8 APK Build
 
 on:
   push:
-    branches: [android-tab-s8]
+    branches: [android-tab-s8, android-tab-s8-input]
   workflow_dispatch:
 
 permissions:
@@ -15,14 +15,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The shell's input handling and the drawing's two-finger navigation, on the host.
+  test-input:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cadcraft-android-input-tests
+          cache-on-failure: true
+      - name: Check the formatting
+        run: cargo fmt -p cadcraft-android -p cadcraft-ui-egui -- --check
+        continue-on-error: true
+      - name: Test the Android shell's input
+        run: cargo test -p cadcraft-android --lib
+      - name: Test the drawing canvas
+        run: cargo test -p cadcraft-ui-egui --lib canvas
+
   build-apk:
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
-      # ARMv9-A / Snapdragon 8 Gen 1 safe across Cortex-X2, A710, and A510 cores
-      CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: "-C target-feature=+neon,+fp16,+dotprod,+lse,+rcpc"
+      # What the Cortex-X2, A710 and A510 cores of the Snapdragon 8 Gen 1 all have; then a smaller library.
+      CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: >-
+        -C target-cpu=cortex-a78
+        -C link-arg=-Wl,--icf=all
+        -C link-arg=-Wl,--pack-dyn-relocs=relr
     steps:
       - name: Free disk space and add 16 GiB swap for ARM64 LTO link
         shell: bash
@@ -108,6 +140,7 @@ jobs:
 
       - name: Prepare signing keystore & assemble signed APK
         env:
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -137,6 +170,8 @@ jobs:
           retention-days: 30
 
       - name: Publish android-tab-s8-latest GitHub Release
+        # Another branch's build is an artifact only, until it is proven on the tablet.
+        if: github.ref == 'refs/heads/android-tab-s8'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

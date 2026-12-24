@@ -818,3 +818,45 @@ fn a_grid_held_crosshair_takes_its_ink_from_the_paper_it_sits_on() {
     assert_eq!(ink, crate::theme::crosshair_color(t.paper), "the ink of the paper under the crosshair");
     assert_ne!(ink, crate::theme::crosshair_color(surround));
 }
+
+/// Two fingers on a touch screen move the drawing with them and zoom it as they part, with nothing picked.
+#[test]
+fn two_fingers_move_and_zoom_the_drawing() {
+    let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut time = 0.0;
+    let mut frame = |app: &mut CadApp, phase, fingers: [Pos2; 2]| {
+        time += 0.02;
+        let touch = |(id, pos): (u64, Pos2)| egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(id), phase, pos, force: None };
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))),
+            time: Some(time),
+            events: (0..).zip(fingers).map(touch).collect(),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+    };
+    let still = [pos2(600.0, 450.0), pos2(800.0, 450.0)];
+    frame(&mut app, egui::TouchPhase::Start, still);
+    frame(&mut app, egui::TouchPhase::Move, still);
+    let under = app.canvas.xf.unwrap().to_world(pos2(700.0, 450.0));
+
+    let aside = still.map(|finger| finger + vec2(40.0, 30.0));
+    frame(&mut app, egui::TouchPhase::Move, aside);
+    frame(&mut app, egui::TouchPhase::Move, aside);
+    let moved = app.canvas.xf.unwrap();
+    assert!(moved.to_screen(under).distance(pos2(740.0, 480.0)) < 1.0, "{:?}", moved.to_screen(under));
+
+    let apart = [aside[0] - vec2(100.0, 0.0), aside[1] + vec2(100.0, 0.0)];
+    frame(&mut app, egui::TouchPhase::Move, apart);
+    frame(&mut app, egui::TouchPhase::Move, apart);
+    let zoomed = app.canvas.xf.unwrap();
+    assert!(zoomed.scale > moved.scale * 1.5, "{} from {}", zoomed.scale, moved.scale);
+    assert!(zoomed.to_screen(under).distance(pos2(740.0, 480.0)) < 1.0, "{:?}", zoomed.to_screen(under));
+    assert!(app.session.pending_window.is_none());
+}

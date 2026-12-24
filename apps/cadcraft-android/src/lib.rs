@@ -9,6 +9,20 @@
 //! - Vulkan `MemoryHints::MemoryUsage`, `adapter.limits()`, `PresentMode::AutoVsync`,
 //!   hardware 8-bit stencil buffer (`stencil_buffer = 8`), `system_font_fallback: false`, and
 //!   desktop `guarded_logic`/`guarded_ui` + clean `on_exit` shutdown.
+//! - Mouse, S Pen (hover, side button) and input-method text winit does not forward (`input`), clicks, drags, right
+//!   clicks and two-finger navigation made of touches (`touch`), and the fast cores for the interface (`cores`).
+
+#[cfg(any(target_os = "android", test))]
+mod cores;
+#[cfg(any(target_os = "android", test))]
+mod input;
+#[cfg(any(target_os = "android", test))]
+mod touch;
+
+/// Building a frame's interface allocates a great deal, and Android's hardened allocator is slow at it.
+#[cfg(target_os = "android")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(target_os = "android")]
 mod android_app {
@@ -20,6 +34,9 @@ mod android_app {
     use android_activity::AndroidApp;
     use cadcraft_engine::{Session, View};
     use cadcraft_ui_egui::{CadApp, Services};
+
+    use crate::cores::Cores;
+    use crate::input::{Input, Pipe};
 
     // Android Bionic Scudo allocator mallopt constants (<malloc.h>).
     const M_PURGE: i32 = -101;
@@ -183,10 +200,18 @@ mod android_app {
         show_perf: bool,
         last_frame: Instant,
         ema_dt_ms: f64,
+        /// `None` when it could not be opened: touch and the keyboard still come through winit.
+        pipe: Option<Pipe>,
+        input: Input,
+        /// Keys pressed on the bar, for the next frame.
+        taps: Vec<egui::Key>,
+        android: AndroidApp,
+        keyboard: bool,
+        cores: Option<Cores>,
     }
 
     impl AndroidShell {
-        fn new(cc: &eframe::CreationContext<'_>, internal_root: PathBuf, external_root: PathBuf) -> Self {
+        fn new(cc: &eframe::CreationContext<'_>, android: AndroidApp, internal_root: PathBuf, external_root: PathBuf) -> Self {
             let docs_dir = internal_root.join("Documents");
             let fast_inbox = internal_root.join("Inbox");
             let ext_inbox = external_root.join("Inbox");
@@ -233,6 +258,10 @@ mod android_app {
             if ext_inbox != internal_root.join("Inbox") {
                 watch_dirs.push(ext_inbox);
             }
+            let wake = cc.egui_ctx.clone();
+            let pipe = Pipe::open(&internal_root.join("input.fifo"), move || wake.request_repaint())
+                .map_err(|error| log::warn!("no mouse, pen hover or input method: {error}"))
+                .ok();
             let trim_flag = internal_root.join(".trim_mem");
             let bg_rx = spawn_bg_watcher(watch_dirs, docs_dir, trim_flag, cc.egui_ctx.clone(), watcher_stop.clone());
 
@@ -246,6 +275,13 @@ mod android_app {
                 show_perf: false,
                 last_frame: Instant::now(),
                 ema_dt_ms: 8.3,
+                pipe,
+                input: Input::default(),
+                taps: Vec::new(),
+                android,
+                keyboard: false,
+                // After the threads started above, which keep every core.
+                cores: Cores::claim(),
             }
         }
 
@@ -332,6 +368,21 @@ mod android_app {
                                         }
                                     } else {
                                         self.viewport_lock.locked_center = None;
+                                    }
+                                }
+                                // What a drawing command needs from a keyboard, for a tablet without one.
+                                for (label, key) in [("Esc", egui::Key::Escape), ("Enter", egui::Key::Enter)] {
+                                    if ui.add(egui::Button::new(egui::RichText::new(label).size(11.5).color(text_col)).fill(idle_fill)).clicked() {
+                                        self.taps.push(key);
+                                    }
+                                }
+                                let keys = egui::Button::new(egui::RichText::new("Keys").size(11.5).color(text_col));
+                                if ui.add(keys.fill(if self.keyboard { active_fill } else { idle_fill })).clicked() {
+                                    self.keyboard = !self.keyboard;
+                                    if self.keyboard {
+                                        self.android.show_soft_input(true);
+                                    } else {
+                                        self.android.hide_soft_input(false);
                                     }
                                 }
                                 if ui.add(egui::Button::new(egui::RichText::new("UI-").size(11.0).color(text_col)).fill(idle_fill)).clicked() {
@@ -438,6 +489,20 @@ mod android_app {
         }
 
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+            let messages = self.pipe.as_mut().map(Pipe::read).unwrap_or_default();
+            let asked = self.input.apply(raw, messages, ctx.pixels_per_point());
+            if asked.paste {
+                // The window's glue holds the text copied here; it sends a paste next frame.
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::RequestPaste);
+            }
+            if let Some(due) = asked.due {
+                ctx.request_repaint_after(Duration::from_secs_f64(due));
+            }
+            for key in self.taps.drain(..) {
+                for pressed in [true, false] {
+                    raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+                }
+            }
             if self.viewport_lock.blocks_zoom() {
                 raw.events.retain(|ev| match ev {
                     egui::Event::Zoom(_) => false,
@@ -478,6 +543,12 @@ mod android_app {
                 None
             };
             self.draw_tablet_bar(&ctx, current_view);
+            if !self.taps.is_empty() {
+                ctx.request_repaint();
+            }
+            if let Some(cores) = &mut self.cores {
+                cores.tick(Instant::now());
+            }
         }
 
         fn on_exit(&mut self) {
@@ -549,6 +620,7 @@ mod android_app {
         let _ = std::fs::create_dir_all(&config_dir);
         cadcraft_engine::settings_dir::set(Some(config_dir));
 
+        let android = app.clone();
         let mut options = eframe::NativeOptions {
             android_app: Some(app),
             stencil_buffer: STENCIL_BITS,
@@ -578,7 +650,7 @@ mod android_app {
         if let Err(e) = eframe::run_native(
             "CADCraft",
             options,
-            Box::new(move |cc| Ok(Box::new(AndroidShell::new(cc, internal_root, external_root)))),
+            Box::new(move |cc| Ok(Box::new(AndroidShell::new(cc, android, internal_root, external_root)))),
         ) {
             log::error!("cadcraft-android terminated with error: {e}");
         }
