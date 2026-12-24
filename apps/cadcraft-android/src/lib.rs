@@ -316,17 +316,17 @@ mod android_app {
             let Some(drawing) = self.cad.canvas.rect.filter(|_| current.is_some() && !self.cad.ui.start_tab) else { return };
             let mut bar = std::mem::take(&mut self.bar);
             let mut larger = 0.0;
-            let place = bar.show(ctx, drawing, |ui, folded| larger = self.bar_buttons(ui, folded, current));
+            let mut place = bar.show(ctx, drawing, |ui, folded| larger = self.bar_buttons(ui, folded, current));
             if larger != 0.0 {
                 bar.rescale(larger);
                 ctx.set_zoom_factor(bar.scale());
             }
             self.bar = bar;
+            if self.show_perf {
+                place = place.union(self.show_counter(ctx, drawing, place));
+            }
             if self.viewport_lock.angle_popup {
                 bar::popup(ctx, drawing, place, 120.0, |ui| self.angle_popup(ui, current));
-            }
-            if self.show_perf {
-                self.show_counter(ctx, drawing);
             }
         }
 
@@ -341,7 +341,8 @@ mod android_app {
             if button(ui, "Keys", self.keyboard) {
                 self.keyboard = !self.keyboard;
                 if self.keyboard {
-                    self.android.show_soft_input(true);
+                    // Asked for outright: with a cover keyboard attached, Android ignores an implicit request.
+                    self.android.show_soft_input(false);
                 } else {
                     self.android.hide_soft_input(false);
                 }
@@ -430,19 +431,19 @@ mod android_app {
             });
         }
 
-        fn show_counter(&mut self, ctx: &egui::Context, drawing: egui::Rect) {
+        fn show_counter(&mut self, ctx: &egui::Context, drawing: egui::Rect, place: egui::Rect) -> egui::Rect {
             let dt = (self.last_frame.elapsed().as_secs_f64() * 1000.0).clamp(1.0, 250.0);
             self.last_frame = Instant::now();
             self.ema_dt_ms = self.ema_dt_ms * 0.85 + dt * 0.15;
             let fps = 1000.0 / self.ema_dt_ms.max(0.1);
             let text = format!(
-                "ARM64 Vulkan · {fps:.0} fps · {:.1} ms (build {:.1} / draw {:.1}) · RSS {}M",
+                "{fps:.0} fps · {:.1} ms (build {:.1} / draw {:.1}) · RSS {}M",
                 self.ema_dt_ms,
                 self.cad.canvas.build_ms,
                 self.cad.canvas.draw_ms,
                 current_rss_mib(),
             );
-            bar::counter(ctx, drawing, text);
+            bar::counter(ctx, drawing, place, text)
         }
 
         /// Keeps the work before Android may end the app: it does so to an app off the screen, without a word.

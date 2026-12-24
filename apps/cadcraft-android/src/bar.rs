@@ -109,19 +109,23 @@ pub(crate) fn button(ui: &mut Ui, text: &str, on: bool) -> bool {
     ui.add(egui::Button::new(text).fill(if on { ACTIVE } else { IDLE }).min_size(BUTTON)).clicked()
 }
 
-/// A panel of the bar, below it or above it where there is no room below.
-pub(crate) fn popup(ctx: &Context, drawing: Rect, bar: Rect, height: f32, add: impl FnOnce(&mut Ui)) {
+/// An area of `height` right below `bar`, or right above it where there is no room below.
+fn beside(id: &'static str, drawing: Rect, bar: Rect, height: f32) -> Area {
     let below = bar.bottom() + MARGIN + height <= drawing.bottom();
-    let (pivot, y) = if below { (Align2::LEFT_TOP, bar.bottom() + 6.0) } else { (Align2::LEFT_BOTTOM, bar.top() - 6.0) };
-    let area = Area::new(Id::unique("cadcraft_android_angle_popup")).pivot(pivot).fixed_pos(pos2(bar.left(), y)).constrain_to(drawing);
-    area.order(Order::Foreground).show(ctx, |ui| egui::Frame::NONE.fill(BACKGROUND).corner_radius(8).inner_margin(8).show(ui, add));
+    let (pivot, y) = if below { (Align2::LEFT_TOP, bar.bottom() + 4.0) } else { (Align2::LEFT_BOTTOM, bar.top() - 4.0) };
+    Area::new(Id::unique(id)).order(Order::Foreground).pivot(pivot).fixed_pos(pos2(bar.left(), y)).constrain_to(drawing)
 }
 
-/// The frame counter's line, in the drawing area's corner away from the bar.
-pub(crate) fn counter(ctx: &Context, drawing: Rect, text: String) -> Rect {
-    let corner = drawing.right_bottom() - Vec2::splat(MARGIN);
-    let area = Area::new(Id::unique("cadcraft_android_perf")).pivot(Align2::RIGHT_BOTTOM).fixed_pos(corner).constrain_to(drawing);
-    let shown = area.interactable(false).order(Order::Foreground).show(ctx, |ui| {
+/// A panel of the bar's.
+pub(crate) fn popup(ctx: &Context, drawing: Rect, bar: Rect, height: f32, add: impl FnOnce(&mut Ui)) {
+    let area = beside("cadcraft_android_angle_popup", drawing, bar, height);
+    area.show(ctx, |ui| egui::Frame::NONE.fill(BACKGROUND).corner_radius(8).inner_margin(8).show(ui, add));
+}
+
+/// The frame counter's line. Returns its place.
+pub(crate) fn counter(ctx: &Context, drawing: Rect, bar: Rect, text: String) -> Rect {
+    let area = beside("cadcraft_android_perf", drawing, bar, 28.0).interactable(false);
+    let shown = area.show(ctx, |ui| {
         egui::Frame::NONE.fill(BACKGROUND).corner_radius(6).inner_margin(6).show(ui, |ui| {
             // In one line: the area alone would wrap it at the width of the last frame's text.
             ui.add(egui::Label::new(RichText::new(text).monospace().size(11.0).color(Color32::from_rgb(90, 232, 175))).extend());
@@ -168,11 +172,11 @@ mod tests {
                         button(ui, label, false);
                     }
                 });
-                popup(ui.ctx(), drawing, place, 100.0, |ui| {
+                let line = counter(ui.ctx(), drawing, place, "120 fps, 8.3 ms, in one row".into());
+                assert!(line.height() < 40.0 && !line.shrink(1.0).intersects(place), "{line:?} {place:?}");
+                popup(ui.ctx(), drawing, place.union(line), 100.0, |ui| {
                     ui.label("angle");
                 });
-                let line = counter(ui.ctx(), drawing, "120 fps, 8.3 ms, a line that must stay in one row".into());
-                assert!(line.height() < 40.0, "{line:?}");
             });
             out.textures_delta.clear();
         }
