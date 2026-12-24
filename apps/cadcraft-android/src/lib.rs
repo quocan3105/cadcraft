@@ -1,14 +1,51 @@
 //! Native ARM64 Android host for CADCraft (Galaxy Tab S8: Snapdragon 8 Gen 1, Adreno 730 Vulkan,
 //! 120 Hz, S Pen, Book Cover Keyboard & Samsung DeX).
+//!
+//! Deeply optimized for low-RAM Android tablets & large 20k+ entity CAD drawings:
+//! - Fast internal UFS 3.1 storage (`internal_data_path`) for `Config/`, `Documents/`, `Inbox/`,
+//!   and `eframe.ron` persistence (eliminates `Saving disabled` and slow FUSE I/O).
+//! - Background `cc-bg-watch` thread for incoming SAF/Intent files (0-copy atomic UFS rename +
+//!   instant `ctx.request_repaint()` wakeup) and Android `onTrimMemory` Scudo heap purge.
+//! - Vulkan `MemoryHints::MemoryUsage`, `adapter.limits()`, `PresentMode::AutoVsync`,
+//!   hardware 8-bit stencil buffer (`stencil_buffer = 8`), `system_font_fallback: false`, and
+//!   desktop `guarded_logic`/`guarded_ui` + clean `on_exit` shutdown.
 
 #[cfg(target_os = "android")]
 mod android_app {
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
     use android_activity::AndroidApp;
     use cadcraft_engine::{Session, View};
     use cadcraft_ui_egui::{CadApp, Services};
+
+    // Android Bionic Scudo allocator mallopt constants (<malloc.h>).
+    const M_PURGE: i32 = -101;
+    const M_PURGE_ALL: i32 = -104;
+    const STENCIL_BITS: u8 = 8;
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+
+    #[allow(unsafe_code)]
+    fn android_purge_allocator() {
+        // SAFETY: Documented thread-safe Android Bionic calls releasing already-freed heap pages.
+        unsafe {
+            if mallopt(M_PURGE_ALL, 0) == 0 {
+                let _ = mallopt(M_PURGE, 0);
+            }
+        }
+    }
+
+    fn current_rss_mib() -> u64 {
+        let Ok(text) = std::fs::read_to_string("/proc/self/statm") else { return 0 };
+        let pages = text.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        (pages * 4) / 1024
+    }
 
     struct StderrLogger;
     impl log::Log for StderrLogger {
@@ -81,12 +118,66 @@ mod android_app {
         }
     }
 
+    enum BgEvent {
+        OpenPath(PathBuf),
+        TrimMemory,
+    }
+
+    fn spawn_bg_watcher(
+        watch_dirs: Vec<PathBuf>,
+        docs_dir: PathBuf,
+        trim_flag: PathBuf,
+        ctx: egui::Context,
+        stop: Arc<AtomicBool>,
+    ) -> mpsc::Receiver<BgEvent> {
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new().name("cc-bg-watch".into()).spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let mut wake = false;
+                if trim_flag.exists() && std::fs::remove_file(&trim_flag).is_ok() {
+                    android_purge_allocator();
+                    let _ = tx.send(BgEvent::TrimMemory);
+                    wake = true;
+                }
+                for dir in &watch_dirs {
+                    let Ok(entries) = std::fs::read_dir(dir) else { continue };
+                    for entry in entries.flatten() {
+                        let src = entry.path();
+                        if !src.is_file() {
+                            continue;
+                        }
+                        let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+                        if name.starts_with('.') || name.ends_with(".tmp") {
+                            continue;
+                        }
+                        let dest = unique_dest(&docs_dir, &name);
+                        let moved = std::fs::rename(&src, &dest).or_else(|_| {
+                            let tmp = dest.with_extension("cc_copying");
+                            std::fs::copy(&src, &tmp)?;
+                            std::fs::rename(&tmp, &dest)?;
+                            let _ = std::fs::remove_file(&src);
+                            Ok::<(), std::io::Error>(())
+                        });
+                        if moved.is_ok() {
+                            let _ = tx.send(BgEvent::OpenPath(dest));
+                            wake = true;
+                        }
+                    }
+                }
+                if wake {
+                    ctx.request_repaint();
+                }
+                std::thread::sleep(Duration::from_millis(160));
+            }
+        });
+        rx
+    }
+
     struct AndroidShell {
         cad: CadApp,
-        data_root: PathBuf,
-        inbox_dir: PathBuf,
-        docs_dir: PathBuf,
-        last_inbox_poll: Instant,
+        trigger_open: PathBuf,
+        bg_rx: mpsc::Receiver<BgEvent>,
+        watcher_stop: Arc<AtomicBool>,
         viewport_lock: ViewportLock,
         ui_scale: f32,
         show_perf: bool,
@@ -95,27 +186,29 @@ mod android_app {
     }
 
     impl AndroidShell {
-        fn new(cc: &eframe::CreationContext<'_>, data_root: PathBuf) -> Self {
-            let docs_dir = data_root.join("Documents");
-            let exports_dir = data_root.join("Exports");
-            let inbox_dir = data_root.join("Inbox");
-            for d in [&docs_dir, &exports_dir, &inbox_dir] {
+        fn new(cc: &eframe::CreationContext<'_>, internal_root: PathBuf, external_root: PathBuf) -> Self {
+            let docs_dir = internal_root.join("Documents");
+            let fast_inbox = internal_root.join("Inbox");
+            let ext_inbox = external_root.join("Inbox");
+            let exports_dir = external_root.join("Exports");
+            for d in [&docs_dir, &fast_inbox, &ext_inbox, &exports_dir] {
                 let _ = std::fs::create_dir_all(d);
             }
 
             cadcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
             cc.egui_ctx.all_styles_mut(|s| s.animation_time = 0.14);
 
-            let trigger_open = data_root.join(".pick_open");
-            let docs_for_save = docs_dir.clone();
+            let trigger_open = internal_root.join(".pick_open");
+            let trigger_for_service = trigger_open.clone();
+            let exports_for_save = exports_dir.clone();
             let services = Services {
                 pick_open: Some(Box::new(move || {
-                    let _ = std::fs::write(&trigger_open, b"cad");
+                    let _ = std::fs::write(&trigger_for_service, b"cad");
                     None
                 })),
                 pick_save: Some(Box::new(move |name: &str| {
                     let clean = Path::new(name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "drawing.dxf".into());
-                    Some(docs_for_save.join(clean).to_string_lossy().into_owned())
+                    Some(exports_for_save.join(clean).to_string_lossy().into_owned())
                 })),
                 ..Services::default()
             };
@@ -128,18 +221,26 @@ mod android_app {
                 cad.load_prefs(&prefs);
             }
             if let Some(rs) = &cc.wgpu_render_state {
-                cad.set_wgpu(rs, None);
+                let stencil = eframe::egui_wgpu::depth_format_from_bits(0, STENCIL_BITS);
+                cad.set_wgpu(rs, stencil);
             }
 
             let ui_scale = 0.95_f32;
             cc.egui_ctx.set_zoom_factor(ui_scale);
 
+            let watcher_stop = Arc::new(AtomicBool::new(false));
+            let mut watch_dirs = vec![fast_inbox];
+            if ext_inbox != internal_root.join("Inbox") {
+                watch_dirs.push(ext_inbox);
+            }
+            let trim_flag = internal_root.join(".trim_mem");
+            let bg_rx = spawn_bg_watcher(watch_dirs, docs_dir, trim_flag, cc.egui_ctx.clone(), watcher_stop.clone());
+
             Self {
                 cad,
-                data_root,
-                inbox_dir,
-                docs_dir,
-                last_inbox_poll: Instant::now() - Duration::from_secs(2),
+                trigger_open,
+                bg_rx,
+                watcher_stop,
                 viewport_lock: ViewportLock::default(),
                 ui_scale,
                 show_perf: false,
@@ -148,24 +249,17 @@ mod android_app {
             }
         }
 
-        fn poll_inbox(&mut self) {
-            if self.last_inbox_poll.elapsed() < Duration::from_millis(450) {
-                return;
-            }
-            self.last_inbox_poll = Instant::now();
-            let Ok(entries) = std::fs::read_dir(&self.inbox_dir) else { return };
-            for entry in entries.flatten() {
-                let src = entry.path();
-                if !src.is_file() {
-                    continue;
-                }
-                let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-                if name.starts_with('.') || name.ends_with(".tmp") {
-                    continue;
-                }
-                let dest = unique_dest(&self.docs_dir, &name);
-                if std::fs::rename(&src, &dest).or_else(|_| std::fs::copy(&src, &dest).and_then(|_| std::fs::remove_file(&src))).is_ok() {
-                    self.cad.open_path(&dest);
+        fn drain_bg(&mut self, ctx: &egui::Context) {
+            while let Ok(ev) = self.bg_rx.try_recv() {
+                match ev {
+                    BgEvent::OpenPath(dest) => {
+                        self.cad.open_path(&dest);
+                        ctx.request_repaint();
+                    }
+                    BgEvent::TrimMemory => {
+                        android_purge_allocator();
+                        log::info!("cadcraft-android: trimmed memory on Android onTrimMemory (rss={} MiB)", current_rss_mib());
+                    }
                 }
             }
         }
@@ -175,7 +269,7 @@ mod android_app {
             let idle_fill = egui::Color32::from_rgba_unmultiplied(26, 31, 38, 225);
             let text_col = egui::Color32::from_rgb(235, 242, 248);
 
-            egui::Area::new(egui::Id::unique("cadcraft_android_bar"))
+            egui::Area::new(egui::Id::new("cadcraft_android_bar"))
                 .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(10.0, -34.0))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
@@ -187,7 +281,7 @@ mod android_app {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 if ui.add(egui::Button::new(egui::RichText::new("Open").size(11.5).color(text_col)).fill(idle_fill)).clicked() {
-                                    let _ = std::fs::write(self.data_root.join(".pick_open"), b"cad");
+                                    let _ = std::fs::write(&self.trigger_open, b"cad");
                                 }
                                 let angle_label = if self.viewport_lock.lock_angle {
                                     format!("Lock {:.0} deg", wrap_deg(self.viewport_lock.angle_deg))
@@ -262,7 +356,7 @@ mod android_app {
                 });
 
             if self.viewport_lock.angle_popup {
-                egui::Area::new(egui::Id::unique("cadcraft_android_angle_popup"))
+                egui::Area::new(egui::Id::new("cadcraft_android_angle_popup"))
                     .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(10.0, -70.0))
                     .order(egui::Order::Foreground)
                     .show(ctx, |ui| {
@@ -313,10 +407,13 @@ mod android_app {
                 self.ema_dt_ms = self.ema_dt_ms * 0.85 + dt * 0.15;
                 let fps = 1000.0 / self.ema_dt_ms.max(0.1);
                 let text = format!(
-                    "ARM64 Vulkan · {fps:.0} fps · {:.1} ms (build {:.1} / draw {:.1})",
-                    self.ema_dt_ms, self.cad.canvas.build_ms, self.cad.canvas.draw_ms
+                    "ARM64 Vulkan · {fps:.0} fps · {:.1} ms (build {:.1} / draw {:.1}) · RSS {}M",
+                    self.ema_dt_ms,
+                    self.cad.canvas.build_ms,
+                    self.cad.canvas.draw_ms,
+                    current_rss_mib(),
                 );
-                egui::Area::new(egui::Id::unique("cadcraft_android_perf"))
+                egui::Area::new(egui::Id::new("cadcraft_android_perf"))
                     .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 36.0))
                     .order(egui::Order::Foreground)
                     .interactable(false)
@@ -335,8 +432,8 @@ mod android_app {
 
     impl eframe::App for AndroidShell {
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-            self.poll_inbox();
-            self.cad.logic(ctx);
+            self.drain_bg(ctx);
+            self.cad.guarded_logic(ctx);
             self.cad.close_path(ctx);
         }
 
@@ -355,6 +452,7 @@ mod android_app {
         fn save(&mut self, storage: &mut dyn eframe::Storage) {
             storage.set_string(cadcraft_ui_egui::options::PROFILE_KEY, self.cad.profile_json());
             storage.set_string(cadcraft_ui_egui::PREFS_KEY, self.cad.prefs_json());
+            storage.set_string(cadcraft_ui_egui::autosave::PREFS_KEY, cadcraft_ui_egui::autosave::prefs_json());
         }
 
         fn persist_egui_memory(&self) -> bool {
@@ -369,7 +467,7 @@ mod android_app {
                     state.set_view_quiet(v);
                 }
             }
-            self.cad.ui(ui);
+            self.cad.guarded_ui(ui);
             let current_view = if let Ok(state) = self.cad.session.state_mut() {
                 let mut v = state.view();
                 if self.viewport_lock.enforce(&mut v) {
@@ -380,6 +478,13 @@ mod android_app {
                 None
             };
             self.draw_tablet_bar(&ctx, current_view);
+        }
+
+        fn on_exit(&mut self) {
+            self.watcher_stop.store(true, Ordering::Relaxed);
+            self.cad.cancel_screenshots();
+            self.cad.shutdown_autosave();
+            android_purge_allocator();
         }
     }
 
@@ -434,27 +539,46 @@ mod android_app {
         log::set_max_level(log::LevelFilter::Info);
         install_io_hooks();
 
-        let data_root = app
-            .external_data_path()
-            .or_else(|| app.internal_data_path())
+        let internal_root = app
+            .internal_data_path()
+            .or_else(|| app.external_data_path())
             .unwrap_or_else(|| PathBuf::from("/data/local/tmp/cadcraft"));
-        let config_dir = data_root.join("Config");
+        let external_root = app.external_data_path().unwrap_or_else(|| internal_root.clone());
+
+        let config_dir = internal_root.join("Config");
         let _ = std::fs::create_dir_all(&config_dir);
         cadcraft_engine::settings_dir::set(Some(config_dir));
 
         let mut options = eframe::NativeOptions {
             android_app: Some(app),
+            stencil_buffer: STENCIL_BITS,
+            system_font_fallback: false,
+            persist_window: false,
+            persistence_path: Some(internal_root.join("eframe.ron")),
             ..Default::default()
         };
+        options.wgpu_options.surface.present_mode = eframe::wgpu::PresentMode::AutoVsync;
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
             create.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
             create.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN | eframe::wgpu::Backends::GL;
+            let default_desc = create.device_descriptor.clone();
+            create.device_descriptor = Arc::new(move |adapter| {
+                if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+                    return default_desc(adapter);
+                }
+                eframe::wgpu::DeviceDescriptor {
+                    label: Some("cadcraft android window"),
+                    required_limits: adapter.limits(),
+                    memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+                    ..Default::default()
+                }
+            });
         }
 
         if let Err(e) = eframe::run_native(
             "CADCraft",
             options,
-            Box::new(move |cc| Ok(Box::new(AndroidShell::new(cc, data_root)))),
+            Box::new(move |cc| Ok(Box::new(AndroidShell::new(cc, internal_root, external_root)))),
         ) {
             log::error!("cadcraft-android terminated with error: {e}");
         }

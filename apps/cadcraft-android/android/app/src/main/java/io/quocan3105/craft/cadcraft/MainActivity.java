@@ -40,14 +40,14 @@ public class MainActivity extends GameActivity {
         @Override
         public void run() {
             if (!polling) return;
-            File root = getExternalFilesDir(null);
+            File root = getFilesDir();
             if (root != null) {
                 File flag = new File(root, ".pick_open");
                 if (flag.exists() && flag.delete()) {
                     launchSafPicker();
                 }
             }
-            handler.postDelayed(this, 350);
+            handler.postDelayed(this, 200);
         }
     };
 
@@ -122,7 +122,8 @@ public class MainActivity extends GameActivity {
 
     private void copyUriToInbox(final Uri uri) {
         ioPool.execute(() -> {
-            File root = getExternalFilesDir(null);
+            File root = getFilesDir();
+            if (root == null) root = getExternalFilesDir(null);
             if (root == null) return;
             File inbox = new File(root, "Inbox");
             if (!inbox.exists()) inbox.mkdirs();
@@ -132,7 +133,7 @@ public class MainActivity extends GameActivity {
             try (InputStream in = getContentResolver().openInputStream(uri);
                  FileOutputStream out = new FileOutputStream(tmp)) {
                 if (in == null) return;
-                byte[] buf = new byte[65536];
+                byte[] buf = new byte[131072];
                 int n;
                 while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                 out.flush();
@@ -163,7 +164,7 @@ public class MainActivity extends GameActivity {
         applyTabletChrome();
         enableHighestRefreshRate();
         polling = true;
-        handler.postDelayed(pollPickTrigger, 350);
+        handler.postDelayed(pollPickTrigger, 200);
     }
 
     @Override
@@ -171,6 +172,21 @@ public class MainActivity extends GameActivity {
         polling = false;
         handler.removeCallbacks(pollPickTrigger);
         super.onPause();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            ioPool.execute(() -> {
+                File root = getFilesDir();
+                if (root != null) {
+                    try (FileOutputStream out = new FileOutputStream(new File(root, ".trim_mem"))) {
+                        out.write(String.valueOf(level).getBytes());
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
     }
 
     @Override
