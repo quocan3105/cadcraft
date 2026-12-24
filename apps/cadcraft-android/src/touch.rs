@@ -210,7 +210,9 @@ mod tests {
         let mut raw = egui::RawInput { events, time: Some(now), ..Default::default() };
         touches.apply(&mut raw.events, &[], false, Modifiers::NONE, now);
         let mut seen = (None, false);
-        let _ = ctx.run_ui(raw, |ui| seen = ui.input(|i| (i.multi_touch().map(|touch| touch.translation_delta), i.pointer.any_down())));
+        let look = |i: &egui::InputState| (i.multi_touch().map(|touch| touch.translation_delta), i.pointer.any_down());
+        let mut out = ctx.run_ui(raw, |ui| seen = ui.input(look));
+        out.textures_delta.clear();
         seen
     }
 
