@@ -46,6 +46,8 @@ mod android_app {
     const M_PURGE: i32 = -101;
     const M_PURGE_ALL: i32 = -104;
     const STENCIL_BITS: u8 = 8;
+    /// Where the host's storage keeps the bar's place and the interface's size.
+    const BAR_KEY: &str = "cadcraft.android.bar";
 
     #[allow(unsafe_code)]
     unsafe extern "C" {
@@ -260,7 +262,7 @@ mod android_app {
                 cad.set_wgpu(rs, stencil);
             }
 
-            let bar = cc.storage.and_then(|s| s.get_string(Bar::KEY)).map(|json| Bar::from_json(&json)).unwrap_or_default();
+            let bar = cc.storage.and_then(|s| s.get_string(BAR_KEY)).map(|json| Bar::from_json(&json)).unwrap_or_default();
             cc.egui_ctx.set_zoom_factor(bar.scale());
 
             let watcher_stop = Arc::new(AtomicBool::new(false));
@@ -507,7 +509,7 @@ mod android_app {
             storage.set_string(cadcraft_ui_egui::options::PROFILE_KEY, self.cad.profile_json());
             storage.set_string(cadcraft_ui_egui::PREFS_KEY, self.cad.prefs_json());
             storage.set_string(cadcraft_ui_egui::autosave::PREFS_KEY, cadcraft_ui_egui::autosave::prefs_json());
-            storage.set_string(Bar::KEY, self.bar.json());
+            storage.set_string(BAR_KEY, self.bar.json());
         }
 
         fn persist_egui_memory(&self) -> bool {

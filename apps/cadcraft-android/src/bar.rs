@@ -41,9 +41,7 @@ fn kept_inside(at: Vec2, size: Vec2, area: Rect) -> Vec2 {
 }
 
 impl Bar {
-    /// Where the host's storage keeps [`Self::json`].
-    pub(crate) const KEY: &'static str = "cadcraft.android.bar";
-
+    /// For the host's storage.
     pub(crate) fn json(&self) -> String {
         serde_json::json!({ "at": [self.at.x, self.at.y], "folded": self.folded, "scale": self.scale }).to_string()
     }
@@ -160,9 +158,9 @@ mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton};
 
-    /// Where the bar is after a frame for each of `events`.
+    /// Where the bar is after a frame for each of `events`. The counter's line is in one row beside it.
     fn drawn(ctx: &Context, bar: &mut Bar, drawing: Rect, events: Vec<Vec<Event>>) -> Rect {
-        let mut place = Rect::NOTHING;
+        let (mut place, mut line) = (Rect::NOTHING, Rect::NOTHING);
         for events in events {
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 750.0))), events, ..Default::default() };
             let mut out = ctx.run_ui(raw, |ui| {
@@ -172,14 +170,15 @@ mod tests {
                         button(ui, label, false);
                     }
                 });
-                let line = counter(ui.ctx(), drawing, place, "120 fps, 8.3 ms, in one row".into());
-                assert!(line.height() < 40.0 && !line.shrink(1.0).intersects(place), "{line:?} {place:?}");
+                line = counter(ui.ctx(), drawing, place, "120 fps, 8.3 ms, in one row".into());
                 popup(ui.ctx(), drawing, place.union(line), 100.0, |ui| {
                     ui.label("angle");
                 });
             });
             out.textures_delta.clear();
         }
+        // In an area's first frame, which is not shown, egui only measures it: what counts is the last one.
+        assert!(line.height() < 40.0 && !line.shrink(1.0).intersects(place), "{line:?} {place:?}");
         place
     }
 
