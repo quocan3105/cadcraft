@@ -91,13 +91,13 @@ impl ViewportLock {
         let text_col = egui::Color32::from_rgb(235, 242, 248);
 
         egui::Area::new(egui::Id::unique("cadcraft_viewport_lock_bar"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -34.0))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 31.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(16, 20, 25, 215))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(4))
+                    .fill(egui::Color32::from_rgba_unmultiplied(16, 20, 25, 220))
+                    .corner_radius(egui::CornerRadius::same(7))
+                    .inner_margin(egui::Margin::same(3))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -154,7 +154,7 @@ impl ViewportLock {
     #[cfg(target_arch = "wasm32")]
     fn draw_angle_popup(&mut self, ctx: &egui::Context, current: Option<View>, text_col: egui::Color32) {
         egui::Area::new(egui::Id::unique("cadcraft_viewport_lock_angle_popup"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -70.0))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 62.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::NONE

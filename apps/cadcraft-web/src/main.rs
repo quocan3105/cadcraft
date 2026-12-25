@@ -60,14 +60,14 @@ mod web {
             let dpr = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio());
             let text = format!("{fps:.0} fps · {:.1}ms (b {build_ms:.1} / d {draw_ms:.1}) · {dpr:.2}x", self.ema_dt_ms);
             egui::Area::new(egui::Id::unique("cadcraft_perf_hud"))
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-10.0, -34.0))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 59.0))
                 .order(egui::Order::Foreground)
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::NONE
-                        .fill(egui::Color32::from_rgba_unmultiplied(12, 16, 20, 215))
+                        .fill(egui::Color32::from_rgba_unmultiplied(12, 16, 20, 220))
                         .corner_radius(egui::CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
