@@ -9,14 +9,16 @@ use web_sys::js_sys;
 /// How long the object URL stays valid after the click; browsers read it asynchronously.
 const REVOKE_AFTER_MS: i32 = 60_000;
 
-/// Start a browser download of `bytes` as a file called `name` with MIME type `mime`.
-///
-/// `Ok` once the download was triggered. Where it lands (or whether the user cancels a "save as"
-/// prompt of the browser) is up to the browser and can't be observed from the page.
-pub fn download(name: &str, mime: &str, bytes: &[u8]) -> Result<(), String> {
-    if name.trim().is_empty() {
-        return Err("a file name is required".into());
+fn is_ipad_like() -> bool {
+    let Some(nav) = web_sys::window().map(|w| w.navigator()) else { return false };
+    let ua = nav.user_agent().unwrap_or_default();
+    if ua.contains("iPad") || ua.contains("iPhone") {
+        return true;
     }
+    ua.contains("Macintosh") && nav.max_touch_points() > 1
+}
+
+fn anchor_download(name: &str, mime: &str, bytes: &[u8]) -> Result<(), String> {
     let window = web_sys::window().ok_or("no browser window")?;
     let document = window.document().ok_or("no browser document")?;
     let body = document.body().ok_or("the page has no body")?;
@@ -35,6 +37,65 @@ pub fn download(name: &str, mime: &str, bytes: &[u8]) -> Result<(), String> {
     });
     if window.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), REVOKE_AFTER_MS).is_err() {
         let _ = web_sys::Url::revoke_object_url(&url);
+    }
+    Ok(())
+}
+
+/// On iPadOS Safari, try `navigator.share({ files })` so exported DWG/DXF/PDF drawings can save
+/// directly to Files or AirDrop; falls back to `<a download>` on non-cancel failure.
+fn try_ipad_share(name: &str, mime: &str, bytes: &[u8]) -> bool {
+    if !is_ipad_like() {
+        return false;
+    }
+    let Some(w) = web_sys::window() else { return false };
+    let nav = w.navigator();
+    let Ok(share_fn) = js_sys::Reflect::get(&nav, &"share".into()).and_then(|v| v.dyn_into::<js_sys::Function>()) else {
+        return false;
+    };
+    let Ok(can_share_fn) = js_sys::Reflect::get(&nav, &"canShare".into()).and_then(|v| v.dyn_into::<js_sys::Function>()) else {
+        return false;
+    };
+    let Ok(file_ctor) = js_sys::Reflect::get(&w, &"File".into()).and_then(|v| v.dyn_into::<js_sys::Function>()) else {
+        return false;
+    };
+    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
+    let bag = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&bag, &"type".into(), &mime.into());
+    let ctor_args = js_sys::Array::of3(&parts, &name.into(), &bag);
+    let Ok(file) = js_sys::Reflect::construct(&file_ctor, &ctor_args) else {
+        return false;
+    };
+    let files = js_sys::Array::of1(&file);
+    let payload = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&payload, &"files".into(), &files);
+    let _ = js_sys::Reflect::set(&payload, &"title".into(), &name.into());
+    if !can_share_fn.call1(&nav, &payload).ok().and_then(|v| v.as_bool()).unwrap_or(false) {
+        return false;
+    }
+    let Ok(promise) = share_fn.call1(&nav, &payload).and_then(|v| v.dyn_into::<js_sys::Promise>()) else {
+        return false;
+    };
+    let fallback_name = name.to_string();
+    let fallback_mime = mime.to_string();
+    let fallback_bytes = bytes.to_vec();
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Err(err) = wasm_bindgen_futures::JsFuture::from(promise).await {
+            let err_name = js_sys::Reflect::get(&err, &"name".into()).ok().and_then(|v| v.as_string()).unwrap_or_default();
+            if err_name != "AbortError" {
+                let _ = anchor_download(&fallback_name, &fallback_mime, &fallback_bytes);
+            }
+        }
+    });
+    true
+}
+
+/// Start a browser download (or native iPadOS Share Sheet) of `bytes` as `name` with MIME `mime`.
+pub fn download(name: &str, mime: &str, bytes: &[u8]) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("a file name is required".into());
+    }
+    if !try_ipad_share(name, mime, bytes) {
+        anchor_download(name, mime, bytes)?;
     }
     Ok(())
 }

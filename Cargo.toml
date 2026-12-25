@@ -129,6 +129,42 @@ lto = "thin"
 codegen-units = 16
 debug = 0
 
+# iPad Pro 2020 (6 GB RAM, Safari JetSam) & tablet web build: strips symbols and size-optimizes
+# cold CAD I/O/UI crates while keeping 2D geometry, constraint solving, and GPU tessellation at -O3.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 16
+strip = true
+panic = "abort"
+debug = false
+
+[profile.wasm-release.package."*"]
+opt-level = "s"
+
+[profile.wasm-release.package.cadcraft-io]
+opt-level = "z"
+[profile.wasm-release.package.cadcraft-doc]
+opt-level = "z"
+[profile.wasm-release.package.cadcraft-ui-egui]
+opt-level = "z"
+[profile.wasm-release.package.naga]
+opt-level = "z"
+[profile.wasm-release.package.serde_json]
+opt-level = "z"
+[profile.wasm-release.package.krilla]
+opt-level = "z"
+[profile.wasm-release.package.hayro-interpret]
+opt-level = "z"
+
+[profile.wasm-release.package.cadcraft-geom]
+opt-level = 3
+[profile.wasm-release.package.cadcraft-render]
+opt-level = 3
+[profile.wasm-release.package.cadcraft-constraints]
+opt-level = 3
+
 # PDF backends for craft-pdf: pinned to the same reviewed craft-libs revision as craft-pdf itself
 # (Cargo ignores dependency-local patches).
 [patch.crates-io]

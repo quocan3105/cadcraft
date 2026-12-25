@@ -57,9 +57,10 @@ mod web {
             }
             self.last_ms = now;
             let fps = if self.ema_dt_ms > 0.0 { 1000.0 / self.ema_dt_ms } else { 0.0 };
-            let text = format!("{fps:.0} fps · {:.1} ms (build {build_ms:.1} / draw {draw_ms:.1})", self.ema_dt_ms);
-            egui::Area::new(egui::Id::new("cadcraft_perf_hud"))
-                .anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 36.0))
+            let dpr = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio());
+            let text = format!("{fps:.0} fps · {:.1}ms (b {build_ms:.1} / d {draw_ms:.1}) · {dpr:.2}x", self.ema_dt_ms);
+            egui::Area::new(egui::Id::unique("cadcraft_perf_hud"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-10.0, -34.0))
                 .order(egui::Order::Foreground)
                 .interactable(false)
                 .show(ctx, |ui| {
@@ -68,9 +69,28 @@ mod web {
                         .corner_radius(egui::CornerRadius::same(6))
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new(text).monospace().size(11.0).color(egui::Color32::from_rgb(90, 232, 175)));
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(text).monospace().size(11.0).color(egui::Color32::from_rgb(90, 232, 175)),
+                                )
+                                .extend(),
+                            );
                         });
                 });
+        }
+    }
+
+    /// Prevent accidental tab close / reload on standalone web when the active drawing is dirty.
+    fn guard_unload(unsaved: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let Some(w) = web_sys::window() else { return };
+        let cb = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
+            if unsaved.load(std::sync::atomic::Ordering::Relaxed) {
+                e.prevent_default();
+                let _ = web_sys::js_sys::Reflect::set(&e, &"returnValue".into(), &"".into());
+            }
+        });
+        if w.add_event_listener_with_callback("beforeunload", cb.as_ref().unchecked_ref()).is_ok() {
+            cb.forget();
         }
     }
 
@@ -85,6 +105,7 @@ mod web {
         title: Option<String>,
         viewport_lock: crate::viewport_lock::ViewportLock,
         perf: PerfHud,
+        unsaved: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl eframe::App for Shell {
@@ -96,7 +117,9 @@ mod web {
             report_open_error(&mut self.app, self.host.as_ref());
             crate::file_providers::publish(&self.app.file_providers);
             let drawing = self.app.session.state().ok();
-            crate::push_title(&mut self.title, drawing.map(|d| d.title.as_str()), drawing.is_some_and(|d| d.is_dirty()), set_page_title);
+            let dirty = drawing.is_some_and(|d| d.is_dirty());
+            self.unsaved.store(dirty, std::sync::atomic::Ordering::Relaxed);
+            crate::push_title(&mut self.title, drawing.map(|d| d.title.as_str()), dirty, set_page_title);
             if let Some(bridge) = &self.host {
                 bridge.report_dirty(&self.app);
             }
@@ -248,6 +271,12 @@ mod web {
             let mut options = eframe::WebOptions::default();
             if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
                 create.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
+                let orig_desc = create.device_descriptor.clone();
+                create.device_descriptor = std::sync::Arc::new(move |adapter| {
+                    let mut desc = orig_desc(adapter);
+                    desc.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
+                    desc
+                });
                 if q.contains("webgl") {
                     create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
                 }
@@ -303,6 +332,10 @@ mod web {
                             bridge.listen(inbox.clone());
                             bridge.post_ready();
                         });
+                        let unsaved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        if host.is_none() {
+                            guard_unload(unsaved.clone());
+                        }
                         let reduced_motion = web_sys::window().and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten());
                         Ok(Box::new(Shell {
                             app,
@@ -312,6 +345,7 @@ mod web {
                             title: None,
                             viewport_lock: crate::viewport_lock::ViewportLock::from_query(&q),
                             perf: PerfHud::new(crate::tablet::wants_perf(&q)),
+                            unsaved,
                         }))
                     }),
                 )

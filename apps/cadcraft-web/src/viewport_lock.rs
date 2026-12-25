@@ -90,8 +90,8 @@ impl ViewportLock {
         let idle_fill = egui::Color32::from_rgba_unmultiplied(28, 33, 40, 225);
         let text_col = egui::Color32::from_rgb(235, 242, 248);
 
-        egui::Area::new(egui::Id::new("cadcraft_viewport_lock_bar"))
-            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -34.0))
+        egui::Area::new(egui::Id::unique("cadcraft_viewport_lock_bar"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -34.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::NONE
@@ -102,7 +102,7 @@ impl ViewportLock {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let angle_label = if self.lock_angle {
-                                format!("🔒 {:.0}° ▾", wrap_deg(self.angle_deg))
+                                format!("● {:.0}° ▾", wrap_deg(self.angle_deg))
                             } else {
                                 let cur = current.map_or(0.0, |v| wrap_deg(v.twist.to_degrees() as f32));
                                 format!("Góc {:.0}° ▾", cur)
@@ -113,7 +113,7 @@ impl ViewportLock {
                                 self.angle_popup = !self.angle_popup;
                             }
 
-                            let zoom_label = if self.blocks_zoom() { "🔒 Zoom" } else { "Zoom" };
+                            let zoom_label = if self.blocks_zoom() { "● Zoom" } else { "Zoom" };
                             let zoom_btn = egui::Button::new(egui::RichText::new(zoom_label).size(11.5).color(text_col))
                                 .fill(if self.blocks_zoom() { active_fill } else { idle_fill });
                             if ui.add(zoom_btn).clicked() {
@@ -125,7 +125,7 @@ impl ViewportLock {
                                 self.locked_height = if self.lock_zoom { current.map(|v| v.height) } else { None };
                             }
 
-                            let view_label = if self.lock_view { "🔒 Khung" } else { "Khung" };
+                            let view_label = if self.lock_view { "● Khung" } else { "Khung" };
                             let view_btn = egui::Button::new(egui::RichText::new(view_label).size(11.5).color(text_col))
                                 .fill(if self.lock_view { active_fill } else { idle_fill });
                             if ui.add(view_btn).clicked() {
@@ -153,8 +153,8 @@ impl ViewportLock {
 
     #[cfg(target_arch = "wasm32")]
     fn draw_angle_popup(&mut self, ctx: &egui::Context, current: Option<View>, text_col: egui::Color32) {
-        egui::Area::new(egui::Id::new("cadcraft_viewport_lock_angle_popup"))
-            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -70.0))
+        egui::Area::new(egui::Id::unique("cadcraft_viewport_lock_angle_popup"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -70.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::NONE

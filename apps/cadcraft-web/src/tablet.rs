@@ -155,8 +155,13 @@ fn install_palm_rejection(canvas: &web_sys::HtmlCanvasElement) {
             let pen_active = Rc::clone(&pen_active);
             let pen_last_ms = Rc::clone(&pen_last_ms);
             move |e: web_sys::TouchEvent| {
+                // Never block Apple Pencil's own touch events (`Touch.touchType === "stylus"`).
+                if touch_event_has_stylus(&e) {
+                    return;
+                }
                 let recent_pen = pen_active.get() || (now_ms() - pen_last_ms.get() < 350.0);
                 if recent_pen && e.cancelable() {
+                    e.stop_immediate_propagation();
                     e.prevent_default();
                 }
             }
@@ -167,12 +172,46 @@ fn install_palm_rejection(canvas: &web_sys::HtmlCanvasElement) {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn touch_event_has_stylus(e: &web_sys::TouchEvent) -> bool {
+    let Ok(list) = js_sys::Reflect::get(e, &"changedTouches".into()) else { return false };
+    let len = js_sys::Reflect::get(&list, &"length".into()).ok().and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+    for i in 0..len {
+        if let Ok(touch) = js_sys::Reflect::get_u32(&list, i)
+            && js_sys::Reflect::get(&touch, &"touchType".into()).ok().and_then(|v| v.as_string()).as_deref() == Some("stylus")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+fn is_external_text_input_focused() -> bool {
+    let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.active_element()) else {
+        return false;
+    };
+    let tag = el.tag_name();
+    if tag.eq_ignore_ascii_case("TEXTAREA") {
+        return true;
+    }
+    if tag.eq_ignore_ascii_case("INPUT") {
+        // egui's hidden IME input sits right after the canvas element; let chords reach CADCraft there.
+        let is_egui_hidden = el.previous_element_sibling().is_some_and(|s| s.tag_name().eq_ignore_ascii_case("CANVAS"));
+        return !is_egui_hidden;
+    }
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
 fn install_keyboard_guard() {
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen::closure::Closure;
 
     let Some(w) = web_sys::window() else { return };
     let on_key = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(|e: web_sys::KeyboardEvent| {
+        if is_external_text_input_focused() {
+            return;
+        }
         let ctrl_or_meta = e.ctrl_key() || e.meta_key();
         let alt_graph = e.get_modifier_state("AltGraph");
         let composing = e.is_composing();
@@ -185,7 +224,7 @@ fn install_keyboard_guard() {
             e.prevent_default();
         }
     });
-    let _ = w.add_event_listener_with_callback("keydown", on_key.as_ref().unchecked_ref());
+    let _ = w.add_event_listener_with_callback_and_bool("keydown", on_key.as_ref().unchecked_ref(), true);
     on_key.forget();
 }
 
