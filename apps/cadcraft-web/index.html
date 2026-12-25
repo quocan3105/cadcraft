@@ -25,7 +25,7 @@
       }
     })();
   </script>
-  <link data-trunk rel="rust" data-bin="cadcraft-web" data-cargo-profile="wasm-release" data-wasm-opt="s" data-weak-refs />
+  <link data-trunk rel="rust" data-bin="cadcraft-web" data-cargo-profile="wasm-release" data-wasm-opt="s" data-wasm-opt-params="--enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals" data-weak-refs />
   <style>
     :root { color-scheme: dark; }
     html, body {
